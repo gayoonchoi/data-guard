@@ -1,0 +1,38 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Private/generated local data; do not push without owner approval
+1. RuleEngine/outputs/
+5. ExcelReport/outputs/
+DataGuard_RuleKB_UserBuilt/
+DataGuard_RuleKB_v01/_backups/
+DataGuard_RuleKB_v01/rules/
+DataGuard_RuleKB_v01/catalog.json
+DataGuard_RuleKB_v01/audit.json
+DataGuard_RuleKB_v01/rule_dictionary.json
+DataGuard_RuleKB_v01/rule_index.csv
+DataGuard_RuleKB_v01/folder_mapping.template.json
+experiments/ollama_standalone/test_results/
+
+# Generated reports, local source data, optional copies
+*.xlsx
+*.xls
+*.csv
+*.jsonl
+*.wav
+*.mp3
+*.zip
+*.7z
+*.env
+.env.*
+_local_archive/
+
+# ChatGPT code-helper: local script runs & internal paths
+local_runs/
+.dataguard_backups/
+
+*.mp4

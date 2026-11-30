@@ -1,0 +1,12 @@
+{
+  "original_regular_files": 389,
+  "active_from_original": 204,
+  "archived_from_original": 173,
+  "removed_rebuildable_bytecode": 12,
+  "active_bytes_from_original": 4227959,
+  "archive_bytes_from_original": 51278478,
+  "git_history_preserved": true,
+  "source_python_files_unchanged": true,
+  "case_rag_lab_present_in_upload": false,
+  "case_rag_added_from_prior_verified_zip": true
+}
