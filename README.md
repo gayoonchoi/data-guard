@@ -4,7 +4,7 @@
 
 > **상태 (2026-11-30):** 핵심 단계별 자동화 PoC 개발 완료. 검사결과서 기반 초안 생성, ChatGPT 요청 자료 구성, 생성 코드 검토·보관 및 선택적 로컬 실행을 지원합니다. 외부 LLM API는 직접 연동하지 않았으며, ④·⑤는 향후 확장을 위해 화면만 유지한 미개발 기능입니다. 원본 데이터의 자동 수정이나 보완 완료를 보증하지 않습니다.
 
-<img width="991" height="503" alt="image" src="https://github.com/user-attachments/assets/81d93af9-61e5-4873-828f-c83b06784947" />
+<img width="1092" height="583" alt="image" src="https://github.com/user-attachments/assets/e1f4d21c-da08-4dc1-b796-a63c5b761cd9" />
 
 ## PoC Demo Video
 
