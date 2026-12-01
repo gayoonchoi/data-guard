@@ -62,11 +62,29 @@ PROMPT_TEMPLATE = """[DataGuard Agent | TTA 보완결과서 자동 작성]
 - 확인되지 않은 값은 추정하지 않으며, 수정 제안을 실제 보완 완료로 집계하지 않습니다.
 - 기존 보완결과서의 파일명, 행 순서, 시트, 서식 및 규칙 원문을 유지합니다.
 
+[보완 전/후 작성 형식 - 필수 / 모든 사업에 공통 적용]
+- 프로퍼티, 검사 규칙, 검사 항목, 파일명은 이미 별도 컬럼에 있으므로 보완 전/후에 반복 기재하지 않습니다.
+- 보완 전 칸에는 확인된 원래 오류값만 `검사 당시 오류: 유사 백화`와 같이 짧게 씁니다. 예시의 값은 실제 검사결과서 및 실제 데이터에서 추출해야 하며 하드코딩하지 마세요.
+- 보완 전에서 `검사 프로퍼티: ... / 검사 규칙: ... / 현재 확인값: ...`을 반복하여 붙이지 마세요.
+- 보완 후 칸에는 값 변경이 명확하면 `"유사 백화" → "유사 백태" 수정 필요 (미적용)`처럼 기존값, 목표값, 적용 상태만 작성합니다.
+- 보완 후에 `annotations[0].category_name:`처럼 이미 프로퍼티 칸에 있는 경로를 반복하지 마세요.
+- 목표값은 반드시 검사결과서의 사업별 구문규칙과 실제 데이터로 결정하며, 알 수 없으면 `수정값 확인 필요 (미적용)`으로 씁니다.
+- 이 단계에서는 원본 라벨링 데이터를 수정하지 않으므로 절대로 `수정 완료`, `재검증 완료`, `보완 완료`로 기재하지 마세요.
+- ⑤ 단계에서 실제 데이터를 수정하고 재검증 성공한 행에 한해서만 ⑥ 최종 Excel에서 `"이전값" → "수정값" 수정 및 재검증 완료`라고 바꿉니다.
+- 구문 규칙 원문은 구문 규칙 시트에 그대로 보존하고, 상세 보완 목록의 기존 컬럼 순서와 행 순서를 변경하지 마세요.
+
 4. 결과물
 - 원본을 수정하지 않는 완성된 Python 파일(.py)을 제공합니다.
 - 파일명은 `(사업번호)오류검증보완_사업명_보완차수_작성일.py` 형식을 사용합니다.
 - `--inspection`, `--data-dir`, `--draft`, `--output` 인자를 지원합니다.
 - 검증 결과 Excel과 확인이 필요한 항목의 로그를 생성합니다.
+
+5. Excel 대용량 처리 성능 (필수)
+- openpyxl로 검사결과서를 분석할 때 `read_only=True` 워크시트에 대해 반복문에서 `ws.cell(row, column)`을 호출하면 전체 XML을 여러 번 재파싱하여 매우 느려질 수 있습니다.
+- `read_only=True`를 사용한다면 반드시 `for row in ws.iter_rows(values_only=True)`로 시트당 순차 반복하고 필요한 열은 `row[index]`로 조회하세요.
+- `ws.max_row` 범위와 `ws.cell()`을 조합한 중첩 반복을 절대 작성하지 마세요.
+- 시트별로 필요한 데이터는 한 번만 순회하고, JSON 파일도 파일당 한 번만 읽으세요.
+- 필요 시 `read_only=False`로 열되 검사결과서의 크기와 메모리를 고려하세요.
 
 실제 문서와 데이터에서 확인한 근거만 사용하고, 사업별 오류값을 임의로 하드코딩하지 마세요."""
 
@@ -162,62 +180,89 @@ def _risk_flags(tree):
     return sorted(found)
 
 
+def _excel_performance_notes(tree):
+    """성능 관련 참고 안내만 생성. 정적 추측으로 실행을 차단하지 않음.
+
+    함수/메서드 단위로 확인하며 서로 다른 함수의 Excel 읽기/쓰기를
+    혼동하지 않습니다. AST 분석은 실행시간을 보증하지 않습니다.
+    """
+    notes = []
+    scopes = [n for n in ast.walk(tree)
+              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    if not scopes:
+        scopes = [tree]
+    for scope in scopes:
+        # 중첩 함수는 별도 스코프로 취급
+        nodes = [n for n in ast.walk(scope)
+                 if n is scope or not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        readonly = any(
+            isinstance(n, ast.keyword) and n.arg == 'read_only'
+            and isinstance(n.value, ast.Constant) and n.value.value is True
+            for n in nodes)
+        cell_access = any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == 'cell' for n in nodes)
+        repeated = any(isinstance(n, (ast.For, ast.While)) for n in nodes)
+        if readonly and cell_access and repeated:
+            name = getattr(scope, 'name', '최상위 코드')
+            notes.append(f'`{name}()` 내부에 읽기 전용 Excel 셀 반복 조회 가능성이 있습니다. '
+                         '실제 성능은 코드를 확인하세요.')
+    return notes
+
+
 def preview_script(uploaded_file):
     try:
         path, content, tree = _script_read(uploaded_file)
         digest = sha256_file(path)
         flags = _risk_flags(tree)
-
-        state = {
-            'sha256': digest,
-            'filename': path.name,
-            'blocked': bool(flags)
-        }
-
-        status = (
-            f'**첨부 확인:** `{path.name}` · '
-            f'{path.stat().st_size:,} bytes · '
-            f'SHA-256 `{digest[:16]}…` · Python 문법 정상'
-        )
-
+        state = {'sha256': digest, 'filename': path.name,
+                 'blocked': bool(flags), 'risk_flags': flags}
+        status = (f'**파일 검토 완료:** `{path.name}` · '
+                  f'{path.stat().st_size:,} bytes · '
+                  f'SHA-256 `{digest[:16]}…` · Python 문법 정상')
         if flags:
-            status += (
-                '\n\n**보안 검사 결과:** '
-                '위험한 실행·삭제 관련 함수가 감지되었습니다. '
-                '실행을 차단합니다: '
-                + ', '.join(flags)
-            )
+            status += ('\n\n**실행 차단 — 위험 함수 발견:** ' + ', '.join(flags)
+                       + '\n코드를 검토하고 안전한 방식으로 수정한 뒤 다시 업로드하세요.')
         else:
-            status += (
-                '\n\n**보안 검사 결과:** '
-                '단순 위험 함수 검사에서 발견된 항목 없음. '
-                '**이 검사는 안전성을 보증하지 않습니다.** '
-                '전체 코드를 직접 검토하세요.'
-            )
-
-        if not all(
-            k in content for k in (
-                '--inspection',
-                '--data-dir',
-                '--draft',
-                '--output'
-            )
-        ):
-            status += (
-                '\n\n**표준 인자 검사:** '
-                'DataGuard 표준 인자 중 일부가 '
-                '코드에서 확인되지 않습니다. '
-                'argparse 인터페이스가 맞는지 점검하세요.'
-            )
-
+            status += ('\n\n**1차 보안 검사:** 차단 대상 함수가 발견되지 않았습니다. '
+                       '단, 정적 검사는 코드 안전성을 보증하지 않으므로 직접 검토가 필요합니다.')
+        notes = _excel_performance_notes(tree)
+        if notes:
+            status += ('\n\n**Excel 성능 참고(실행 차단 아님):** '
+                       + ' / '.join(notes))
+        if not all(k in content for k in
+                   ('--inspection', '--data-dir', '--draft', '--output')):
+            status += ('\n\n**표준 인자 확인 필요:** '
+                       '`--inspection`, `--data-dir`, `--draft`, `--output` 중 '
+                       '일부가 코드에서 확인되지 않습니다.')
+        if not flags:
+            status += ('\n\n**다음 작업:** 코드 미리보기 확인 → '
+                       '실행 동의 체크 → 로컬 실행. '
+                       '실제 데이터 수정 여부는 실행 결과와 파일을 따로 검증하세요.')
         return status, content[:60000], state
-
     except (OSError, ValueError, SyntaxError, UnicodeError) as e:
-        return (
-            f'**파일 확인 실패:** {type(e).__name__}: {e}',
-            '',
-            {}
-        )
+        return (f'**파일 확인 실패:** {type(e).__name__}: {e}', '', {})
+
+
+def _friendly_run_summary(stdout):
+    """검증 로그에서 확인된 사실만 사용자 안내로 표시한다."""
+    import ast as _ast
+    info = []
+    match = re.search(r'오류행\s*[:：]\s*([\d,]+)', stdout)
+    if match:
+        info.append(f'분석한 오류행: **{match.group(1)}건**')
+    state_match = re.search(r'상태\s*[:：]\s*(\{[^\r\n]*\})', stdout)
+    if state_match:
+        try:
+            counts = _ast.literal_eval(state_match.group(1))
+            if isinstance(counts, dict):
+                for k, v in counts.items():
+                    if isinstance(v, int) and not isinstance(v, bool) and len(info) < 9:
+                        info.append(f'{k}: **{v:,}건**')
+        except (ValueError, SyntaxError, TypeError, MemoryError):
+            pass
+    return ('\n\n**검증 결과**\n' + '  \n'.join(info)) if info else ''
+
 
 def save_script(uploaded_file, review_state):
     try:
@@ -240,7 +285,7 @@ def run_uploaded_script(uploaded_file, review_state, approved,
     if not approved:
         return '**실행 중단:** 코드를 직접 검토하고 실행 동의 체크박스를 선택해 주세요.', None, ''
     if not review_state or review_state.get('blocked'):
-        return '**실행 중단:** 코드 검토가 필요하거나 위험 함수가 감지됐습니다.', None, ''
+        return ('**실행 중단:** 먼저 「코드 내용 확인」을 누르고 결과를 확인하세요. ' '위험 함수가 감지된 경우 해당 코드를 수정한 뒤 다시 첨부해야 합니다.'), None, ''
     try:
         src, _, tree = _script_read(uploaded_file)
         if sha256_file(src) != review_state.get('sha256'):
@@ -300,8 +345,15 @@ def run_uploaded_script(uploaded_file, review_state, approved,
             return f'**실행 실패:** Python 종료 코드 {process.returncode}. 로그를 확인해 주세요.', None, log
         if not output.is_file() or not zipfile.is_zipfile(output):
             return '**실행 실패:** 지정된 위치에 유효한 XLSX 결과가 생성되지 않았습니다.', None, log
-        return ('**스크립트 실행 완료:** 새 Excel 파일 생성됨. '
-                '**보완 후 내용의 정확성·완료 상태는 검토 후 확정하세요.**'), str(output), log
+        return ('**보완결과서 Excel 생성 완료**\n\n'
+                'Python이 정상 종료했고 새 결과 Excel이 생성되었습니다.'
+                + _friendly_run_summary(process.stdout)
+                + '\n\n**현재 상태:** 보고서 파일이 생성된 것이며, '
+                  '실제 라벨링 데이터 수정 완료를 뜻하지 않습니다. '
+                  '결과 Excel의 보완 전·후 내용과 실제 파일을 확인하세요.\n\n'
+                  '**다음 단계:** ⑤ 실제 데이터 연결 및 수정 → '
+                  '⑥ 보완 전후 Excel 최종 반영. '
+                  '상세 정보는 아래 실행 로그에서 확인할 수 있습니다.'), str(output), log
     except subprocess.TimeoutExpired:
         return '**실행 중단:** 제한 시간을 초과했습니다. 생성된 결과물은 검증 전 사용하지 마세요.', None, ''
     except (OSError, ValueError, SyntaxError) as e:
@@ -424,7 +476,7 @@ def load_current_for_step6(report_inspection, report_output, matcher_inspection,
 def build_script_help_tab(report_input=None, report_download=None, matcher_folder=None,
                           choose_folder=None, matcher_inspection=None,
                           review_csv=None, agent_csv=None, generated_csv=None,
-                          step5_output=None):
+                          step5_output=None, completed_report_state=None):
     """build_app()의 gr.Blocks 문맥 내부에서 호출."""
     gr.Markdown('### ChatGPT에 맞춤 Python 코드 작성 요청 → .py 첨부 → 로컬 실행')
     gr.Markdown('TTA에 공유할 수 있는 절차 안내용입니다. **이 탭은 ChatGPT에 직접 연결되지 않으며**, '
@@ -536,6 +588,17 @@ def build_script_help_tab(report_input=None, report_download=None, matcher_folde
     review.click(preview_script, [uploaded], [status, code, reviewed])
     uploaded.change(lambda: ('', '', {}, False), outputs=[status, code, reviewed, approved])
     save.click(save_script, [uploaded, reviewed], [save_status, saved_file])
-    run.click(run_uploaded_script,
-              [uploaded, reviewed, approved, inspection, folder, draft, timeout],
-              [result, output, logs], concurrency_limit=1)
+    # ④ 실행 완료 결과를 ⑤ 단계에 전달. 기존 3개 출력 계약은 그대로 유지.
+    if completed_report_state is not None:
+        def run_and_forward(*args):
+            message, output_path, run_log = run_uploaded_script(*args)
+            # 실패 또는 중단 시 이전 실행 파일을 잘못 재사용하지 않음.
+            return message, output_path, run_log, output_path if output_path else None
+
+        run.click(run_and_forward,
+                  [uploaded, reviewed, approved, inspection, folder, draft, timeout],
+                  [result, output, logs, completed_report_state], concurrency_limit=1)
+    else:
+        run.click(run_uploaded_script,
+                  [uploaded, reviewed, approved, inspection, folder, draft, timeout],
+                  [result, output, logs], concurrency_limit=1)

@@ -1,4 +1,4 @@
-"""DataGuard Agent — 누적 구축용 Rule KB UI v0.5.3.
+"""DataGuard — 누적 구축용 Rule KB UI v0.5.3.
 
 화면은 ① 검사결과서 등록, ② 불일치 규칙 승인 두 탭만 제공한다.
 파일/시트 미리보기·시연용 오류 및 결과서 UI를 제거했다.
@@ -290,7 +290,7 @@ def create_report(inspection_file, round_number):
         status = (f"**초안 생성 완료 — {result['project_id']}번**  \n"
                   f"규칙 {result['groups']}개 그룹 · 오류 목록 {result['issues']:,}건 · "
                   "보완 완료 0건  \n"
-                  "검사결과서 기준 초안이며 ④ 실제 데이터 검토 내역은 반영하지 않았습니다.")
+                  "검사결과서 기준 초안입니다. 실제 수정·검증 결과는 ⑤·⑥에서 반영합니다.")
         status = (f"**③ 생성기: {result.get('generator_version', '확인 불가')}**  \n" + status)
         if result.get('warnings'):
             status += '\n**검사결과서 집계 불일치(검토 필요):** ' + ' / '.join(result['warnings'][:8])
@@ -299,61 +299,77 @@ def create_report(inspection_file, round_number):
         return f'초안 생성 실패: {type(exc).__name__}: {exc}', None
 
 
-def apply_step5_review(inspection_file, draft_report, evidence_csv_file):
-    """⑤ Apply ④ review CSV to an existing ③ draft, as a NEW Excel file."""
-    if not inspection_file or not draft_report or not evidence_csv_file:
-        return '검사결과서·③ 초안 Excel·④ 검토 CSV를 모두 선택해 주세요.', None
+def prepare_correction_plan(inspection, source_mode, folder_path, zip_file):
+    """⑤ 전 사업 공통 검증 CSV 및 명시적 수정계획 생성 (원본 불변)."""
+    if not inspection:
+        return '검사결과서 Excel이 필요합니다.', None, None, None
     try:
-        # Separate output folders retain the user's original report filename without
-        # silently overwriting previous runs or the inspection-only ③ output.
+        msg, _, evidence_csv, _ = inspect_before_after(
+            inspection, source_mode, folder_path, zip_file, False)
+        if not evidence_csv:
+            raise ValueError(msg)
+        root=Path(__file__).resolve().parent
+        import importlib.util as ilu
+        path=root/'1. RuleEngine'/'approved_data_editor.py'
+        spec=ilu.spec_from_file_location('dg_approved_editor',path)
+        mod=ilu.module_from_spec(spec);spec.loader.exec_module(mod)
+        out=mod.make_plan(evidence_csv,root/'1. RuleEngine'/'outputs'/'approved_plans')
+        c=out['counts']
+        summary=(f'**⑤ 수정계획 생성 완료** · 오류행 {len(out["rows"]):,}건 · '
+                 f'명시적 수정 후보 {c.get("변경 후보",0):,}건 · '
+                 f'검토 필요 {c.get("수정값 검토 필요",0)+c.get("확인 필요",0):,}건  \n'
+                 '**CSV의 `수정값(JSON)`과 `수정 승인` 열을 확인한 후 승인된 행만 반영됩니다.** '
+                 '예: 문자열 수정값은 `"유사 백태"`처럼 JSON 문자열로 입력하고, 승인에는 `Y` 입력. '
+                 '초안 문장이 모호하면 자동 수정값을 만들지 않습니다.')
+        return summary, out['path'], evidence_csv, pd.DataFrame(out['rows'][:40])
+    except Exception as exc:
+        return f'⑤ 검증/수정계획 실패: {type(exc).__name__}: {exc}', None, None, None
+
+
+def execute_approved_plan(plan_csv, source_mode, folder_path, user_approval):
+    """수정 계획 승인을 받은 경우에만 원본 밖 별도 디렉터리에 수정본 생성."""
+    if source_mode!='folder':
+        return 'ZIP은 읽기 전용입니다. 수정하려면 라벨링 데이터를 로컬 폴더로 준비하세요.', None, None
+    if not plan_csv or not folder_path:
+        return '라벨링 폴더와 검토 완료한 수정계획 CSV가 필요합니다.',None,None
+    try:
         from datetime import datetime
         from uuid import uuid4
-        root = Path(__file__).resolve().parent
-        bridge_path = root / '5. ExcelReport' / 'evidence_report_bridge.py'
-        spec = importlib.util.spec_from_file_location('dg_step5_evidence_bridge', bridge_path)
-        bridge = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bridge)
-        out_dir = (root / '5. ExcelReport' / 'outputs' / 'evidence_applied'
-                   / (datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:8]))
-        result = bridge.apply_evidence(
-            report_path=draft_report,
-            inspection_path=inspection_file,
-            evidence_csv=evidence_csv_file,
-            output_dir=out_dir,
-        )
-        stats = result['statistics']
-        msg = (f"**⑤ 반영 완료 — 사업 {result['project_id']}**  \n"
-               f"실제값 확인 {stats.get('실제값 확인',0):,}건 · "
-               f"검토 대기 {stats.get('검토 대기',0):,}건 · "
-               f"삭제·제외 간주 {stats.get('삭제·제외 간주',0):,}건 · "
-               f"대조 완료 {stats.get('대조 완료',0):,}건 · "
-               f"Ollama 제안 반영 {stats.get('로컬LLM 제안 반영',0):,}건  \n"
-               "③ 초안·구문규칙·원본 라벨링데이터는 변경하지 않았습니다. "
-               "수정 지시 초안이며 실제 보완 완료 건수는 0건입니다.")
-        return msg, result['path']
+        root=Path(__file__).resolve().parent
+        spec=importlib.util.spec_from_file_location('dg_edit_apply',root/'1. RuleEngine'/'approved_data_editor.py')
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        output=root/'local_runs'/'approved_corrections'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:6])
+        result=mod.apply_plan(plan_csv,folder_path,output/'수정본_라벨링데이터',bool(user_approval))
+        c=result['counts']
+        return (f'**수정본 생성 결과** · 실제 수정·재검증 {c.get("실제 수정·재검증 완료",0):,}건 · '
+                f'이미 동일값 {c.get("이미 동일값 · 변경 없음",0):,}건 · '
+                f'그 외 {sum(v for k,v in c.items() if k not in ("실제 수정·재검증 완료","이미 동일값 · 변경 없음")):,}건  \n'
+                f'원본은 변경하지 않았습니다. 수정본 폴더: `{result["output_dir"]}`'), result['csv'], result['csv']
     except Exception as exc:
-        return f'⑤ 반영 실패: {type(exc).__name__}: {exc}', None
+        return f'수정 실패: {type(exc).__name__}: {exc}',None,None
 
 
-def load_step5_inputs(report_inspection, report_output, matcher_inspection, review_csv, ollama_csv=None):
-    """Convenience: copy session files into ⑤ controls, without processing them."""
-    inspection_file = report_inspection or matcher_inspection
-    n_proposals = _model_csv_count(ollama_csv) if ollama_csv else None
-    llm_note = ('⚠️ Ollama 수정안 0건: ④ 기본 검토 CSV를 사용합니다. '
-                '원본 파일 매칭 실패 원인을 먼저 확인하세요.'
-                if n_proposals == 0 else
-                (f'Ollama 수정 제안 {n_proposals}건 포함' if n_proposals is not None else ''))
-    review_csv = (ollama_csv if n_proposals else review_csv)
-    if not inspection_file or not report_output or not review_csv:
-        missing = []
-        if not inspection_file: missing.append('검사결과서')
-        if not report_output: missing.append('③ 보완결과서 초안')
-        if not review_csv: missing.append('④ 검토 CSV')
-        return (gr.update(value=inspection_file), gr.update(value=report_output),
-                gr.update(value=review_csv),
-                '불러올 파일이 없습니다: ' + ', '.join(missing) + ' · 아래에서 파일을 직접 선택할 수 있어요.')
-    return (gr.update(value=inspection_file), gr.update(value=report_output),
-            gr.update(value=review_csv), '③ 초안과 ④ CSV를 불러왔어. 사업 ID가 같은지 확인 후 ⑤를 실행해 주세요. ' + llm_note)
+def apply_verified_review(inspection, draft_report, verified_csv):
+    """⑥ 재검증한 기록만 Excel에 반영. 외부/로컬 LLM 비사용."""
+    if not inspection or not draft_report or not verified_csv:
+        return '검사결과서·③ 초안 Excel·⑤ 수정검증로그 CSV가 모두 필요합니다.',None
+    try:
+        from datetime import datetime
+        from uuid import uuid4
+        root=Path(__file__).resolve().parent
+        bridge_path=root/'5. ExcelReport'/'evidence_report_bridge.py'
+        spec=importlib.util.spec_from_file_location('dg_verified_bridge',bridge_path)
+        bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(bridge)
+        target=root/'5. ExcelReport'/'outputs'/'verified'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:7])
+        result=bridge.apply_evidence(report_path=draft_report,inspection_path=inspection,
+                                     evidence_csv=verified_csv,output_dir=target)
+        stats=result['statistics']
+        return (f'**⑥ Excel 반영 완료 — 사업 {result["project_id"]}**  \n'
+                f'수정본 재검증 완료 {stats.get("실제 수정·재검증 완료",0):,}건 · '
+                f'확인 대기 {stats.get("검토 대기",0):,}건. '
+                '구문규칙 시트·검사결과서·원본 라벨링데이터는 보존했습니다.'),result['path']
+    except Exception as exc:
+        return f'⑥ Excel 반영 실패: {type(exc).__name__}: {exc}',None
 
 
 def choose_local_folder(current_path):
@@ -383,18 +399,8 @@ def choose_local_folder(current_path):
                              '프로그램이 사용자 PC의 Windows 데스크톱에서 실행되는지 확인하세요.')
 
 
-def _model_csv_count(path):
-    if not path or not Path(path).is_file():
-        return None
-    with open(path, encoding='utf-8-sig', newline='') as f:
-        reader = csv.DictReader(f)
-        if '로컬LLM 결과' not in (reader.fieldnames or []):
-            return None
-        return sum(row.get('로컬LLM 결과', '').startswith('제안 생성') for row in reader)
-
-
 def match_error_files(inspection_file, source_mode, folder_path, zip_file):
-    """④ 로컬/ZIP 파일 매칭. 검사결과서와 라벨링 원본을 읽기 전용으로 취급."""
+    """⑤ 로컬/ZIP 파일 매칭. 검사결과서와 라벨링 원본을 읽기 전용으로 취급."""
     empty = pd.DataFrame(columns=['규칙그룹', '파일명(원문)', '검사 항목', '매칭상태', '실제 데이터 위치'])
     if not inspection_file:
         return '검사결과서 Excel을 올려 주세요.', empty, None, None
@@ -438,7 +444,7 @@ def match_error_files(inspection_file, source_mode, folder_path, zip_file):
 
 def inspect_before_after(inspection_file, source_mode, folder_path, zip_file,
                          final_dataset_missing_is_removed=False):
-    """④ actual field values + rule-based correction instructions (NEVER mark completed)."""
+    """⑤ actual field values + rule-based correction instructions (NEVER mark completed)."""
     cols = ['파일명(원문)', '행표기', '검사 프로퍼티', '현재 검증 상태',
             '보완 전(실제값/미리보기)', '보완 후(규칙상 요구사항/초안)', '담당자 조치']
     empty = pd.DataFrame(columns=cols)
@@ -479,294 +485,260 @@ def inspect_before_after(inspection_file, source_mode, folder_path, zip_file,
     except Exception as exc:
         return f'보완 전후 검토 실패: {type(exc).__name__}: {exc}', empty, None, None
 
-def write_local_correction_suggestions(review_csv_path, model_name, limit, include_before):
-    """Optional local-only ④-B: preserve ④ CSV and create a new ⑤-compatible review CSV."""
-    empty = pd.DataFrame(columns=["검사 프로퍼티", "보완 전(실제값/미리보기)",
-                                  "보완 후(규칙상 요구사항/초안)", "로컬LLM 결과"])
-    if not review_csv_path:
-        return "먼저 ④ 검토 CSV를 선택해 주세요.", empty, None
+def dg_prepare_from_report(report,folder):
+    if not report or not folder:
+        return '④ 보완결과서 Excel과 실제 라벨링 데이터 폴더를 지정하세요.',None,pd.DataFrame()
     try:
-        root = Path(__file__).resolve().parent
-        module_path = root / '1. RuleEngine' / 'local_correction_agent.py'
-        if not module_path.is_file():
-            raise FileNotFoundError(f'로컬 수정안 모듈 누락: {module_path}')
-        spec = importlib.util.spec_from_file_location('dg_local_correction_agent', module_path)
-        agent = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(agent)
-        model = str(model_name or 'qwen2.5:7b-instruct').strip()
-        count = int(limit or 10)
-        if not 1 <= count <= 200:
-            raise ValueError('한 번에 1~200건까지 실험할 수 있습니다.')
+        from dataguard_report_data_editor import make_plan
         from datetime import datetime
         from uuid import uuid4
-        destination = (root / '1. RuleEngine' / 'outputs' / 'ollama_review'
-                       / (datetime.now().strftime('%Y%m%d_%H%M%S') + '_'
-                          + uuid4().hex[:8] + '.csv'))
-        result = agent.enhance_csv(
-            source=review_csv_path, destination=destination,
-            model=model, limit=count, include_before=bool(include_before),
-        )
-        preview = pd.read_csv(result['output'], encoding='utf-8-sig',
-                              dtype=str, keep_default_na=False, nrows=30)
-        show_cols = [x for x in ('파일명(원문)', '검사 프로퍼티',
-                                 '보완 전(실제값/미리보기)',
-                                 '보완 후(규칙상 요구사항/초안)',
-                                 '로컬LLM 결과', '로컬LLM 제안 근거')
-                     if x in preview.columns]
-        preview = preview[show_cols]
-        info = (f"**로컬 수정 제안 처리 완료** · 모델 `{model}`  \n"
-                f"제안 생성 {result['generated']:,}건 · "
-                f"실패 {result['failures']:,}건 · 건너뜀 {result['skipped']:,}건 · "
-                f"모델 추론 호출 시도 {result['inference_attempts']:,}회  \n")
-        if result['inference_attempts'] == 0:
-            reasons = ', '.join(f'{k} {v}건' for k, v in result['skip_reasons'].items())
-            info += f"⚠️ **이번 실행에서 모델 추론 0회** — {reasons or '대상 행 없음'}  \n"
-        info += ("실제 데이터와 ④ CSV는 수정하지 않았습니다. "
-                 "결과 CSV를 검토한 뒤 ⑤에서 반영해 주세요.")
-        return info, preview, result['output']
-    except Exception as exc:
-        return f"로컬 수정안 생성 실패: {type(exc).__name__}: {exc}", empty, None
+        root=Path(__file__).resolve().parent/'local_runs'/'report_edit_plans'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:6])
+        r=make_plan(report,folder,root)
+        c=r['counts']
+        return (f'**수정계획 생성 완료** · 보고서 오류행 {c["전체 오류행"]:,}건 · '
+                f'수정 후보 {c["수정 후보"]:,}건 · 확인 필요 {c["확인 필요"]:,}건.  '
+                '**아직 실제 데이터는 수정되지 않았습니다.** CSV에서 수정 승인 열에 Y를 입력하세요.'),r['path'],pd.DataFrame(r['rows'][:40])
+    except Exception as e:
+        return f'⑤ 대조 실패: {type(e).__name__}: {e}',None,pd.DataFrame()
 
 
-# DYNAMIC_CODEGEN_v01 — local, inspection-specific code generator; never executes model Python.
-def generate_dynamic_validator_from_step4(evidence_path, model, include_before):
-    if not evidence_path:
-        return '먼저 ④ 실제 데이터 검증 CSV를 생성해 주세요.', None, None
+def dg_apply_report_plan(plan,folder,destination,approved,report):
+    """Return a readable result folder and created file list, not a Gradio file transfer.
+
+    The CSV log is retained as an ordinary path/state for step ⑥; returning a
+    Desktop path to gr.File would otherwise raise Gradio's cache access error.
+    """
+    if not plan or not folder or not destination:
+        return ('수정계획 CSV, 원본 폴더, 수정본 저장 기준 폴더를 모두 지정하세요.',
+                '', None, '', pd.DataFrame(columns=['생성된 수정본 파일']))
     try:
-        root = Path(__file__).resolve().parent
-        path = root / '1. RuleEngine' / 'dynamic_validator_codegen.py'
-        spec = importlib.util.spec_from_file_location('dg_dynamic_codegen_v01', path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        result = mod.generate(
-            evidence_path, out_dir=root / '1. RuleEngine' / 'outputs' / 'generated_validators',
-            model=str(model or 'qwen2.5:7b-instruct').strip(),
-            include_before=bool(include_before),
-        )
-        if not result.get('script'):
-            return ('⚠️ 생성 안 됨: ' + result.get('notice', '') + '\n\n④ CSV의 파일 연결/실제값/검사 규칙을 확인하세요.'), None, None
-        text = ('**동적 Python 생성 성공** — ' + result['notice'] + '\n\n'
-                + '**중요:** 수정안은 Ollama 제안이며 실제 수정 완료가 아닙니다. '
-                + 'Python 파일은 검토용/재실행용입니다. ⑤에는 생성된 검토 CSV를 사용하세요.')
-        return text, result['script'], result['csv']
-    except Exception as exc:
-        return '동적 코드 생성 실패: ' + type(exc).__name__ + ': ' + str(exc), None, None
+        from dataguard_report_data_editor import apply_plan
+        r = apply_plan(plan, folder, destination, approved, report_file=report)
+        c = r['counts']
+        created = r.get('created_files', [])
+        count = len(created)
+        folder_path = str(r['output_dir'])
+        msg = (f'**⑤ 실제 파일 수정 결과** · 생성된 `_1차.json` **{count:,}개** · '
+               f'수정·재검증 완료 **{c["실제 수정·재검증 완료"]:,}건** · '
+               f'보류 {c["수정 보류"]:,}건.  \n\n'
+               f'**수정본 저장 폴더:** `{folder_path}`  \n\n'
+               '아래에서 생성된 파일을 확인하세요. 원본은 변경되지 않았습니다. '
+               '⑥에서 완료 건을 최종 Excel에 반영할 수 있습니다.')
+        if count == 0:
+            msg = ('**⑤ 수정본 생성 0개**: 현재 실행에서 새 `_1차.json`이 만들어지지 않았습니다. '
+                   '수정계획의 기존값 일치, 동일 파일 존재, 원본 폴더 경로를 확인하세요.  \n\n'
+                   f'**확인할 저장 폴더:** `{folder_path}`')
+        preview = pd.DataFrame({'생성된 수정본 파일': created[:200]})
+        return msg, str(r['csv']), str(r['csv']), folder_path, preview
+    except Exception as e:
+        return (f'⑤ 수정 중단: {type(e).__name__}: {e}', '', None, '',
+                pd.DataFrame(columns=['생성된 수정본 파일']))
 
 
-def load_step5_with_codegen(report_inspection, report_output, matcher_inspection, review_csv,
-                            ollama_csv=None, generated_csv=None):
-    chosen = generated_csv if generated_csv and (_model_csv_count(generated_csv) or 0) > 0 else ollama_csv
-    return load_step5_inputs(report_inspection, report_output, matcher_inspection,
-                             review_csv, chosen)
+def dg_open_corrected_folder(folder_path):
+    """Only open the previously returned correction folder on the local Windows PC."""
+    path = Path(str(folder_path or '')).expanduser()
+    if not path.is_dir() or path.name != '2.라벨링데이터_1차':
+        return '저장 폴더가 아직 생성되지 않았습니다. 먼저 수정본 생성 버튼을 실행하세요.'
+    if sys.platform != 'win32':
+        return f'Windows 파일 탐색기에서 다음 경로를 직접 여세요: `{path}`'
+    try:
+        os.startfile(str(path))
+        return f'파일 탐색기에서 수정본 폴더를 열었습니다: `{path}`'
+    except OSError as e:
+        return f'폴더 열기 실패: {e}. 경로를 복사하여 직접 열어 주세요.'
+
+
+def dg_finalize_from_report(report,verified,destination):
+    if not report or not verified:return '④ 보완결과서와 ⑤ 재검증 CSV를 지정하세요.',None
+    try:
+        from dataguard_report_data_editor import finalize_excel
+        from dataguard_report_data_editor import _project_id, _read_csv, _project_output_root
+        base_dir = _project_output_root(destination or Path.home() / 'Desktop', _project_id(report, _read_csv(verified)))
+        r=finalize_excel(report,verified,base_dir/'보완_1차'/'3.Other_1차')
+        import shutil
+        import tempfile
+        from uuid import uuid4
+        export_root = Path(tempfile.gettempdir()) / 'dataguard_report_exports'
+        export_root.mkdir(parents=True,exist_ok=True)
+        served = export_root / (uuid4().hex[:8] + '_' + Path(r['path']).name)
+        shutil.copy2(r['path'],served)
+        return (f'**⑥ 최종 Excel 생성 완료** · 재검증 완료 {r["completed"]:,}건만 반영했습니다. '
+                '기존 보고서와 구문 규칙은 보존했습니다.'),str(served)
+    except Exception as e:
+        return f'⑥ 최종 Excel 생성 실패: {type(e).__name__}: {e}',None
 
 
 CSS = """
-.gradio-container {max-width: 1050px !important; margin: auto !important;}
+.gradio-container {max-width: 1560px !important; margin: auto !important;}
 #title {margin-bottom: 3px;}
 footer {display: none !important;}
+/* Six workflow tabs on one line, with horizontal scrolling on narrow screens. */
+#workflow-tabs .tab-nav,
+#workflow-tabs [role="tablist"] {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    white-space: nowrap !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    scrollbar-width: thin;
+    width: 100% !important;
+    gap: 2px !important;
+}
+#workflow-tabs .tab-nav button,
+#workflow-tabs [role="tablist"] button[role="tab"] {
+    flex: 0 0 auto !important;
+    min-width: 0 !important;
+    white-space: nowrap !important;
+    word-break: keep-all !important;
+    padding: 9px 10px !important;
+    font-size: 13px !important;
+}
 """
 
 
 def build_app():
     with gr.Blocks(title='DataGuard Agent | 규칙 사전') as demo:
         gr.Markdown('# DataGuard Agent', elem_id='title')
-        gr.Markdown('검사결과서 등록 · 규칙 승인')
+        gr.Markdown('검사결과서 등록 · 규칙 승인 · 보완결과서 생성 · ChatGPT 맞춤 스크립트 · 실제 데이터 연결 및 수정 · 보완 전후 Excel 최종 반영')
         workspace = gr.Radio(choices=WORKSPACES, value='new',
                              label='작업할 지식 사전')
-        with gr.Tab('① 검사결과서 등록'):
-            gr.Markdown('검사결과서(.xlsx)를 올리고 **사업 추가**를 누르세요.')
-            uploads = gr.File(label='검사결과서 업로드', file_count='multiple',
-                              file_types=['.xlsx'], type='filepath')
-            identified = gr.Markdown('')
-            override = gr.Textbox(label='사업 ID (자동 인식되지 않을 때만 입력)',
-                                  placeholder='예: 99', max_lines=1, visible=False)
-            with gr.Row():
-                add_button = gr.Button('사업 추가 / 규칙 갱신', variant='primary')
-                refresh_button = gr.Button('현재 사전 새로고침')
-            register_msg = gr.Markdown('')
-            summary = gr.Markdown('현재 사전 상태를 불러오는 중')
-            conflicts = gr.Dataframe(label='구축기업 ↔ 검사 규칙 불일치',
-                value=pd.DataFrame(columns=VIEW_COLS), interactive=False, wrap=True)
-
-        with gr.Tab('② 규칙 승인'):
-            gr.Markdown('불일치 규칙만 검토해. **검사 규칙과 구축기업 규칙 중 하나를 선택**하면 '
-                        '원본과 별도의 승인 이력으로 저장돼.  '
-                        '현재 자동 활성화 지원 범위는 **정규식(pattern) 충돌**이야.')
-            selector = gr.Dropdown(label='불일치 규칙 선택', choices=[], interactive=True)
-            info = gr.Markdown('불일치 규칙을 선택해 주세요.')
-            with gr.Row():
-                company = gr.Textbox(label='구축기업 구문규칙', interactive=False, lines=2)
-                inspection = gr.Textbox(label='검사 구문규칙', interactive=False, lines=2)
-            status = gr.Textbox(label='현재 승인 상태', interactive=False)
-            source = gr.Radio(choices=[('검사 구문규칙', 'inspection'),
-                                       ('구축기업 구문규칙', 'company')],
-                              value='inspection', label='승인할 출처')
-            reviewer = gr.Textbox(label='검토자', placeholder='승인 이력에 기록할 이름')
-            reason = gr.Textbox(label='결정 근거 / 철회 사유', lines=2,
-                                placeholder='예: 원본 데이터 파일명은 숫자 5자리 + .jpg 형식임을 확인')
-            ack = gr.Checkbox(label='원본 검사결과서의 두 규칙을 직접 확인했습니다.')
-            with gr.Row():
-                approve_button = gr.Button('선택한 규칙 승인', variant='primary')
-                revoke_button = gr.Button('기존 승인 철회')
-            outcome = gr.Markdown('')
-            gr.Markdown('**주의:** 승인 화면은 로컬 PoC이며 사용자 인증·권한 관리 기능은 없어. '
-                        '승인 이력은 `rule_approvals.json`, `rule_approval_history.jsonl`에 기록돼. '
-                        '새 검사결과서로 규칙 원문이 달라지면 과거 승인값은 적용하지 않아.')
-
-        with gr.Tab('③ 보완결과서 생성'):
-            report_input = gr.File(label='검사결과서 Excel', file_count='single',
-                                   file_types=['.xlsx'], type='filepath')
-            report_round = gr.Number(label='보완 차수', value=1, precision=0, minimum=1, maximum=99)
-            gr.Markdown('검사결과서만으로 보완결과서 초안을 생성합니다. ④ 검토 결과는 ⑤에서 별도로 반영합니다.')
-            make_report = gr.Button('보완결과서 초안 생성', variant='primary')
-            report_notice = gr.Markdown('')
-            report_download = gr.File(label='보완결과서 다운로드', interactive=False)
-            gr.Markdown('원본 라벨링데이터가 없는 경우 실제 보완 완료 건수는 0건으로 작성됩니다.')
-
-        with gr.Tab('④ 실제 데이터 연결'):
-            gr.Markdown('검사결과서에 지적된 파일을 로컬 폴더 또는 ZIP에서 찾아 연결합니다. **원본은 수정하지 않습니다.**')
-            matcher_inspection = gr.File(label='검사결과서 Excel', file_count='single',
-                                        file_types=['.xlsx'], type='filepath')
-            matcher_mode = gr.Radio(choices=[('로컬 폴더', 'folder'), ('ZIP 파일', 'zip')],
-                                    value='folder', label='라벨링데이터 위치')
-            with gr.Row():
-                matcher_folder = gr.Textbox(label='로컬 폴더 경로 (자동 입력)',
-                    placeholder=r'C:\...\2.라벨링데이터', scale=5,
-                    info='버튼으로 폴더 선택. Windows 로컬 PC에서 실행 중일 때 팝업이 열립니다.')
-                folder_browse = gr.Button('📁 폴더 선택...', variant='secondary', scale=1)
-            browse_notice = gr.Markdown('')
-            matcher_zip = gr.File(label='라벨링데이터 ZIP', file_count='single',
-                                  file_types=['.zip'], type='filepath', visible=False)
-            matcher_button = gr.Button('오류 파일 찾기', variant='primary')
-            matcher_notice = gr.Markdown('')
-            matcher_preview = gr.Dataframe(label='매칭 결과 미리보기 (처음 150건)',
-                                           interactive=False, wrap=True)
-            with gr.Row():
-                matcher_csv = gr.File(label='전체 매칭 결과 CSV', interactive=False)
-                matcher_json = gr.File(label='매칭 요약 JSON', interactive=False)
-            final_dataset_removed = gr.Checkbox(
-                label='선택한 폴더/ZIP이 최종 보완 데이터셋입니다. 여기에서 없는 오류 파일은 삭제·제외로 간주',
-                value=False,
-                info='최종 보완 데이터셋을 지정한 경우에만 선택하세요. 잘못된 폴더를 선택하면 삭제로 잘못 판정할 수 있습니다.',
-            )
-            gr.Markdown('**보완 전후 검토**: 실제 파일을 확인한 경우에만 현재값을 기록합니다. '
-                        '최종 데이터셋의 미존재 파일은 체크한 경우 삭제·제외로 간주하고, 실제 삭제 이력 확인과는 구분합니다.')
-            inspect_button = gr.Button('보완 전후 검토 초안 생성', variant='secondary')
-            evidence_notice = gr.Markdown('')
-            evidence_preview = gr.Dataframe(label='보완 전후 검토 (처음 40건)', interactive=False, wrap=True)
-            with gr.Row():
-                evidence_csv = gr.File(label='보완 전후 전체 CSV', interactive=False)
-                evidence_json = gr.File(label='검토 요약 JSON', interactive=False)
-
-
-            gr.Markdown('### 선택 기능: 로컬 Correction Agent (Qwen2.5 7B)')
-            gr.Markdown('④의 보완 전후 CSV를 Qwen2.5 모델로 검토하여 한국어 보완 후 수정안을 제안합니다. '
-                        '**외부 API 미사용 · 원본 불변 · 수정 완료 아님**. '
-                        '회사에서 로컬 모델 처리가 허용된 데이터에만 사용하세요.')
-            with gr.Row():
-                agent_use_step4 = gr.Button('④ 검토 CSV 불러오기', variant='secondary')
-                agent_input_csv = gr.File(label='④ 검사 검토 CSV', file_count='single',
-                                          file_types=['.csv'], type='filepath')
-            with gr.Row():
-                agent_model = gr.Textbox(label='로컬 Ollama 모델', value='qwen2.5:7b-instruct')
-                agent_limit = gr.Number(label='최대 제안 생성 건수', value=10,
-                                        precision=0, minimum=1, maximum=200)
-                agent_include_before = gr.Checkbox(
-                    label='실제 보완 전 값 일부를 로컬 모델에 전달 (회사 사용 정책 확인)', value=True)
-            agent_button = gr.Button('Qwen2.5 한국어 수정 제안 생성', variant='secondary')
-            agent_notice = gr.Markdown('')
-            agent_preview = gr.Dataframe(label='Correction Agent 결과 미리보기 (처음 30건)',
-                                         interactive=False, wrap=True)
-            agent_csv = gr.File(label='수정 제안 CSV — ⑤에 사용', interactive=False)
-
-
-
-            # DYNAMIC_CODEGEN_v01 — this is independent of the existing Correction Agent button.
-            gr.Markdown('### ④-C 검증 결과 기반 전용 Python 즉시 생성 (실험)')
-            gr.Markdown('④의 실제값·검사 규칙으로 **로컬 Ollama가 수정 제안을 작성**하고, '
-                        '안전한 Python 템플릿에 저장합니다. 원본 데이터는 변경하지 않습니다.')
-            dynamic_codegen_button = gr.Button('④ 검토 결과 → Python 코드·⑤ CSV 생성', variant='secondary')
-            dynamic_codegen_notice = gr.Markdown('')
-            with gr.Row():
-                dynamic_generated_py = gr.File(label='생성된 전용 Python 코드 (검토·재실행용)', interactive=False)
-                dynamic_generated_csv = gr.File(label='수정 제안 검토 CSV (⑤ 반영용)', interactive=False)
-
-        with gr.Tab('⑤ 보완 전후 Excel 반영'):
-            gr.Markdown('③ Excel과 ④ 검토 CSV 또는 로컬 Correction Agent의 새 CSV를 결합합니다. **원본은 그대로 보존**합니다.')
-            with gr.Row():
-                step5_import = gr.Button('현재 ③·④ 결과 불러오기', variant='secondary')
-            step5_inspection = gr.File(label='검사결과서 Excel', file_count='single',
-                                       file_types=['.xlsx'], type='filepath')
-            step5_draft = gr.File(label='③ 보완결과서 초안 Excel', file_count='single',
+        with gr.Tabs(elem_id="workflow-tabs"):
+            with gr.Tab('① 검사결과서 등록'):
+                gr.Markdown('검사결과서(.xlsx)를 올리고 **사업 추가**를 누르세요.')
+                uploads = gr.File(label='검사결과서 업로드', file_count='multiple',
                                   file_types=['.xlsx'], type='filepath')
-            step5_review = gr.File(label='④ 보완 전후 검토 CSV (Correction Agent CSV 가능)', file_count='single',
-                                   file_types=['.csv'], type='filepath')
-            step5_info = gr.Markdown('')
-            step5_button = gr.Button('보완 전후 Excel 반영', variant='primary')
-            step5_status = gr.Markdown('')
-            step5_download = gr.File(label='⑤ 반영된 보완결과서 다운로드', interactive=False)
-            gr.Markdown('※ 실제 데이터 수정·재검증이 아닌, 보완 전후 검토 기록을 기존 Excel에 작성하는 단계입니다.')
+                identified = gr.Markdown('')
+                override = gr.Textbox(label='사업 ID (자동 인식되지 않을 때만 입력)',
+                                      placeholder='예: 99', max_lines=1, visible=False)
+                with gr.Row():
+                    add_button = gr.Button('사업 추가 / 규칙 갱신', variant='primary')
+                    refresh_button = gr.Button('현재 사전 새로고침')
+                register_msg = gr.Markdown('')
+                summary = gr.Markdown('현재 사전 상태를 불러오는 중')
+                conflicts = gr.Dataframe(label='구축기업 ↔ 검사 규칙 불일치',
+                    value=pd.DataFrame(columns=VIEW_COLS), interactive=False, wrap=True)
 
-        # DYNAMIC_CODEGEN_v01 — use the same Step 4 review CSV, never the original data.
-        dynamic_codegen_button.click(
-            generate_dynamic_validator_from_step4,
-            inputs=[evidence_csv, agent_model, agent_include_before],
-            outputs=[dynamic_codegen_notice, dynamic_generated_py, dynamic_generated_csv],
-            concurrency_limit=1,
-        )
+            with gr.Tab('② 규칙 승인'):
+                gr.Markdown('불일치 규칙만 검토해. **검사 규칙과 구축기업 규칙 중 하나를 선택**하면 '
+                            '원본과 별도의 승인 이력으로 저장돼.  '
+                            '현재 자동 활성화 지원 범위는 **정규식(pattern) 충돌**이야.')
+                selector = gr.Dropdown(label='불일치 규칙 선택', choices=[], interactive=True)
+                info = gr.Markdown('불일치 규칙을 선택해 주세요.')
+                with gr.Row():
+                    company = gr.Textbox(label='구축기업 구문규칙', interactive=False, lines=2)
+                    inspection = gr.Textbox(label='검사 구문규칙', interactive=False, lines=2)
+                status = gr.Textbox(label='현재 승인 상태', interactive=False)
+                source = gr.Radio(choices=[('검사 구문규칙', 'inspection'),
+                                           ('구축기업 구문규칙', 'company')],
+                                  value='inspection', label='승인할 출처')
+                reviewer = gr.Textbox(label='검토자', placeholder='승인 이력에 기록할 이름')
+                reason = gr.Textbox(label='결정 근거 / 철회 사유', lines=2,
+                                    placeholder='예: 원본 데이터 파일명은 숫자 5자리 + .jpg 형식임을 확인')
+                ack = gr.Checkbox(label='원본 검사결과서의 두 규칙을 직접 확인했습니다.')
+                with gr.Row():
+                    approve_button = gr.Button('선택한 규칙 승인', variant='primary')
+                    revoke_button = gr.Button('기존 승인 철회')
+                outcome = gr.Markdown('')
+                gr.Markdown('**주의:** 승인 화면은 로컬 PoC이며 사용자 인증·권한 관리 기능은 없어. '
+                            '승인 이력은 `rule_approvals.json`, `rule_approval_history.jsonl`에 기록돼. '
+                            '새 검사결과서로 규칙 원문이 달라지면 과거 승인값은 적용하지 않아.')
 
-        with gr.Tab('⑥ ChatGPT 맞춤 스크립트'):
-            from chatgpt_script_bridge import build_script_help_tab
-            build_script_help_tab(report_input, report_download, matcher_folder, choose_local_folder,
-                                  matcher_inspection=matcher_inspection,
-                                  review_csv=evidence_csv, agent_csv=agent_csv,
-                                  generated_csv=dynamic_generated_csv,
-                                  step5_output=step5_download)
+            with gr.Tab('③ 보완결과서 생성'):
+                report_input = gr.File(label='검사결과서 Excel', file_count='single',
+                                       file_types=['.xlsx'], type='filepath')
+                report_round = gr.Number(label='보완 차수', value=1, precision=0, minimum=1, maximum=99)
+                gr.Markdown('검사결과서만으로 보완결과서 초안을 생성합니다. ④ ChatGPT 맞춤 스크립트 작성 후 ⑤에서 실제 데이터 연결 및 수정을 진행하고 ⑥에서 보완 전후 Excel 최종 반영을 수행합니다.')
+                make_report = gr.Button('보완결과서 초안 생성', variant='primary')
+                report_notice = gr.Markdown('')
+                report_download = gr.File(label='보완결과서 다운로드', interactive=False)
+                gr.Markdown('원본 라벨링데이터가 없는 경우 실제 보완 완료 건수는 0건으로 작성됩니다.')
 
-        agent_use_step4.click(
-            lambda path: gr.update(value=path),
-            inputs=[evidence_csv], outputs=[agent_input_csv],
-        )
-        agent_button.click(
-            write_local_correction_suggestions,
-            inputs=[agent_input_csv, agent_model, agent_limit, agent_include_before],
-            outputs=[agent_notice, agent_preview, agent_csv],
-            concurrency_limit=1,
-        )
-        step5_import.click(
-            load_step5_with_codegen,
-            inputs=[report_input, report_download, matcher_inspection, evidence_csv, agent_csv, dynamic_generated_csv],
-            outputs=[step5_inspection, step5_draft, step5_review, step5_info],
-        )
-        step5_button.click(
-            apply_step5_review,
-            inputs=[step5_inspection, step5_draft, step5_review],
-            outputs=[step5_status, step5_download],
-            concurrency_limit=1,
-        )
+            with gr.Tab('④ ChatGPT 맞춤 스크립트'):
+                from chatgpt_script_bridge import build_script_help_tab
+                folder_shared = gr.Textbox(visible=False, value='')
+                empty_review = gr.State(None)
+                empty_agent = gr.State(None)
+                empty_generated = gr.State(None)
+                excel_result_state = gr.State(None)
+                chatgpt_completed_state = gr.State(None)
+                build_script_help_tab(report_input, report_download, folder_shared, choose_local_folder,
+                                      matcher_inspection=report_input, review_csv=empty_review,
+                                      agent_csv=empty_agent, generated_csv=empty_generated,
+                                      step5_output=excel_result_state,
+                                      completed_report_state=chatgpt_completed_state)
 
-        folder_browse.click(choose_local_folder,
-            inputs=[matcher_folder], outputs=[matcher_folder, browse_notice],
-            concurrency_limit=1,
-        )
-        matcher_mode.change(
-            lambda mode: (gr.update(visible=mode == 'folder'),
-                          gr.update(visible=mode == 'zip')),
-            inputs=[matcher_mode], outputs=[matcher_folder, matcher_zip]
-        )
-        matcher_button.click(
-            match_error_files,
-            inputs=[matcher_inspection, matcher_mode, matcher_folder, matcher_zip],
-            outputs=[matcher_notice, matcher_preview, matcher_csv, matcher_json],
-            concurrency_limit=1,
-        )
-        inspect_button.click(
-            inspect_before_after,
-            inputs=[matcher_inspection, matcher_mode, matcher_folder, matcher_zip,
-                    final_dataset_removed],
-            outputs=[evidence_notice, evidence_preview, evidence_csv, evidence_json],
-            concurrency_limit=1,
-        )
+            with gr.Tab('⑤ 실제 데이터 연결 및 수정'):
+                gr.Markdown('④에서 생성한 **보완결과서의 보완 후 상태**를 기준으로 실제 JSON 값을 대조합니다. '
+                            '수정계획을 확인한 뒤 승인한 항목만 원본과 구분되는 `_1차.json`으로 저장합니다.')
+                report_for_edit=gr.File(label='④에서 생성한 보완결과서 Excel',file_types=['.xlsx'],type='filepath')
+                load_completed=gr.Button('④ 보완결과서 불러오기',variant='secondary')
+                load_completed_notice=gr.Markdown('')
+                with gr.Row():
+                    source_dir=gr.Textbox(label='실제 라벨링 데이터 폴더 (원본)',
+                        placeholder=r'C:\...\2.라벨링데이터',scale=5)
+                    folder_browse=gr.Button('📁 원본 폴더 선택',scale=1)
+                browse_notice=gr.Markdown('')
+                destination_dir=gr.Textbox(label='수정본 저장 기준 폴더 (기본값: Windows 바탕화면)',
+                    value=str(Path.home() / 'Desktop'),
+                    info='자동 저장: 바탕화면/보완_1차/보완_1차/2.라벨링데이터_1차 (원본과 별도, 파일명 _1차.json)')
+                plan_button=gr.Button('보완결과서 내용과 실제 데이터 대조 · 수정계획 생성',variant='primary')
+                plan_notice=gr.Markdown('')
+                plan_csv=gr.File(label='수정계획 CSV (선택 제외할 행만 수정 승인 열에 N 기입)',interactive=False)
+                plan_preview=gr.Dataframe(label='수정계획 미리보기 (최대 40건)',interactive=False)
+                approved_plan=gr.File(label='검토한 수정계획 CSV 업로드',file_types=['.csv'],type='filepath')
+                apply_approval=gr.Checkbox(label='수정계획의 검증된 후보 전체를 확인했고 실제 수정본 생성을 승인합니다. (CSV에서 N으로 표시한 행 제외)',value=False)
+                apply_button=gr.Button('승인된 변경값 적용 · _1차.json 생성 · 재검증',variant='primary')
+                apply_notice=gr.Markdown('')
+                gr.Markdown('### 생성된 보완_1차 수정본 확인')
+                corrected_folder=gr.Textbox(label='실제 수정본 저장 폴더 (복사하여 Windows 탐색기에서 열기)',
+                    interactive=False,buttons=['copy'],placeholder='수정 후 저장 폴더가 표시됩니다.')
+                corrected_files=gr.Dataframe(label='이번 실행에서 생성된 _1차.json 파일 (최대 200개)',
+                    interactive=False)
+                open_folder_btn=gr.Button('📂 수정본 저장 폴더 열기 (현재 PC)',variant='secondary')
+                open_folder_notice=gr.Markdown('')
+                verified_csv=gr.Textbox(label='수정 결과 기록 CSV 경로 (⑥ 반영용, 직접 확인 가능)',interactive=False,buttons=['copy'])
+                verified_state=gr.State(None)
+                gr.Markdown('**주의:** JSON 단일 필드 변경 중 이전 값과 목표 값이 명확하게 확인된 것만 지원합니다. '
+                            '수정 후보는 자동 승인하지 않습니다. 이름 중복·복합 구조 변경·값 불일치는 확인 대상으로 남깁니다.')
+
+            with gr.Tab('⑥ 보완 전후 Excel 최종 반영'):
+                gr.Markdown('⑤에서 실제 수정 및 재검증한 건만 ④ 보완결과서에 완료 상태로 기록합니다. '
+                            '원본 보고서는 보존하고 최종본을 별도로 저장합니다.')
+                import_button=gr.Button('④ 보완결과서 및 ⑤ 검증결과 불러오기',variant='secondary')
+                final_report=gr.File(label='④ 보완결과서 Excel',file_types=['.xlsx'],type='filepath')
+                final_verified=gr.Textbox(label='⑤ 수정·재검증 결과 CSV 경로',buttons=['copy'])
+                import_notice=gr.Markdown('')
+                excel_button=gr.Button('재검증 완료 건만 최종 Excel 반영',variant='primary')
+                excel_notice=gr.Markdown('')
+                excel_download=gr.File(label='최종 보완결과서 Excel',interactive=False)
+
+        # ④ 실행 완료 Excel을 State로 전달하며, ③ 초안만 있을 경우 사용자에게 안내.
+        load_completed.click(
+            lambda completed:(gr.update(value=completed if completed else None),
+                '④ 실행 완료 보완결과서를 불러왔습니다.' if completed else
+                '④ 실행 완료 파일이 없습니다. ④에서 스크립트를 실행하거나 보완결과서 Excel을 직접 선택하세요.'),
+            [chatgpt_completed_state],[report_for_edit,load_completed_notice])
+        folder_browse.click(choose_local_folder,[source_dir],[source_dir,browse_notice],concurrency_limit=1)
+        source_dir.change(lambda x:x,[source_dir],[folder_shared])
+        plan_button.click(dg_prepare_from_report,
+            [report_for_edit,source_dir],[plan_notice,plan_csv,plan_preview],concurrency_limit=1)
+        apply_button.click(dg_apply_report_plan,
+            [approved_plan,source_dir,destination_dir,apply_approval,report_for_edit],
+            [apply_notice,verified_csv,verified_state,corrected_folder,corrected_files],concurrency_limit=1)
+        open_folder_btn.click(dg_open_corrected_folder,[corrected_folder],[open_folder_notice])
+        import_button.click(
+            lambda completed,chosen,verification:(
+                gr.update(value=chosen or completed),gr.update(value=verification),
+                '④ 보완결과서와 ⑤ 검증결과를 불러왔습니다.' if (chosen or completed) and verification else
+                '④ 보완결과서 또는 ⑤ 검증결과가 없습니다.'),
+            [chatgpt_completed_state,report_for_edit,verified_state],
+            [final_report,final_verified,import_notice])
+        excel_button.click(dg_finalize_from_report,
+            [final_report,final_verified,destination_dir],
+            [excel_notice,excel_download],concurrency_limit=1)
+
         uploads.change(on_uploaded_files, [uploads, workspace], [override, identified])
         workspace.change(on_uploaded_files, [uploads, workspace], [override, identified])
         add_button.click(register_workbooks, [uploads, workspace, override],

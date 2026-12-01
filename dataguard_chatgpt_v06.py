@@ -1,6 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 """
-DataGuard Agent - ChatGPT ⑥ 탭 개선 v0.6
+DataGuard - ChatGPT ⑥ 탭 개선 v0.6
 
 설치:
     python dataguard_chatgpt_v06.py --install

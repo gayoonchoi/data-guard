@@ -1,7 +1,7 @@
 
 # -*- coding: utf-8 -*-
 """
-DataGuard Agent - 022 근로감독관 LLM 학습데이터
+DataGuard - 022 근로감독관 LLM 학습데이터
 구문정확성 보완결과서 자동 작성
 
 원본 Excel 및 라벨링데이터 변경 없음
