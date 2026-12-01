@@ -193,7 +193,6 @@ python "5. ExcelReport\test_evidence_report_bridge.py"
 ## 9. 시연 자료 및 변경 이력
 
 - [초기 DataGuard Agent PoC 시연 영상 (Google Drive)](https://drive.google.com/file/d/1CdGr2d-sfVxVj0_x12jEXVo2GMFy4Hjw/view?usp=sharing) — **초기 버전 영상**으로 현재 6단계 UI와 일부 화면이 다를 수 있습니다. 공개 권한을 확인해야 합니다.
-- [초기 Gradio 화면 이미지](https://github.com/user-attachments/assets/e1f4d21c-da08-4dc1-b796-a63c5b761cd9) — 현재 화면을 반영하지 않을 수 있습니다.
 
 ### 2026-12-01 업데이트
 
