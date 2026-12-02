@@ -489,17 +489,200 @@ def dg_prepare_from_report(report,folder):
     if not report or not folder:
         return '④ 보완결과서 Excel과 실제 라벨링 데이터 폴더를 지정하세요.',None,pd.DataFrame()
     try:
-        from dataguard_report_data_editor import make_plan
+        from csv_row_mapping import resolve_mode
+        is_csv = resolve_mode(report) == 'csv_row'
+        if is_csv:
+            from dataguard_csv_report_editor import make_plan
+        else:
+            from dataguard_report_data_editor import make_plan
         from datetime import datetime
         from uuid import uuid4
         root=Path(__file__).resolve().parent/'local_runs'/'report_edit_plans'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:6])
         r=make_plan(report,folder,root)
         c=r['counts']
         return (f'**수정계획 생성 완료** · 보고서 오류행 {c["전체 오류행"]:,}건 · '
-                f'수정 후보 {c["수정 후보"]:,}건 · 확인 필요 {c["확인 필요"]:,}건.  '
-                '**아직 실제 데이터는 수정되지 않았습니다.** CSV에서 수정 승인 열에 Y를 입력하세요.'),r['path'],pd.DataFrame(r['rows'][:40])
+                f'수정 후보 오류행 {c["수정 후보"]:,}건 · 확인 필요 {c["확인 필요"]:,}건.  '
+                + (f'실제 CSV 수정 작업 {c["수정 작업"]:,}개. 컬럼 변경은 전체 행에 적용됩니다. ' if is_csv else '')
+                + '**아직 실제 데이터는 수정되지 않았습니다.** ' + ('수정계획과 영향 범위를 검토하세요. 전체 일괄 승인 또는 개별 승인을 선택할 수 있습니다.' if is_csv else 'JSON 수정계획은 기존 승인 방식으로 검토하세요.')),r['path'],pd.DataFrame(r['rows'][:40])
     except Exception as e:
         return f'⑤ 대조 실패: {type(e).__name__}: {e}',None,pd.DataFrame()
+
+
+
+
+def dg_prepare_approval(report, folder):
+    """생성한 수정계획을 세션 상태에 자동 연결한다."""
+
+    from dataguard_full_dataset import sha256, read_csv
+
+    try:
+
+        report_hash = sha256(report) if report else None
+
+        msg, plan, preview = dg_prepare_from_report(report, folder)
+
+        if not plan:
+            return msg, None, preview, None, None, False, None, ""
+
+        if sha256(report) != report_hash:
+            raise ValueError("계획 생성 중 보완결과서가 변경되었습니다.")
+
+        plan_hash = sha256(plan)
+        columns, rows = read_csv(plan)
+
+        if sha256(plan) != plan_hash:
+            raise ValueError("수정계획을 읽는 중 파일 변경 감지")
+
+        candidates = [
+            row for row in rows
+            if row.get("현재 상태") == "수정 후보 · 승인 대기"
+        ]
+
+        state = {
+            "path": str(Path(plan).resolve()),
+            "plan_sha256": plan_hash,
+            "report_sha256": report_hash,
+            "source": str(Path(folder).resolve()),
+        }
+
+        from csv_row_mapping import resolve_mode
+
+        if resolve_mode(report) == "csv_row":
+
+            from collections import Counter
+
+            operations = Counter(
+                row.get("작업", "") for row in candidates
+            )
+
+            msg += "\n\n**수정 작업별 집계:** " + " · ".join(
+                f"{kind} {count:,}건"
+                for kind, count in operations.items()
+            )
+
+            preview = pd.DataFrame(rows[:200])
+
+        msg += (
+            f"\n\n**일괄 승인 대상: {len(candidates):,}건**  \n"
+            "전체 일괄 승인 시 수정계획 CSV 재업로드는 필요하지 않습니다. "
+            "컬럼 제거 및 참조 의존성을 포함한 영향 범위를 검토한 뒤 "
+            "승인 체크박스를 선택하세요."
+        )
+
+        return msg, plan, preview, state, None, False, None, ""
+
+    except Exception as e:
+
+        return (
+            f"⑤ 수정계획 연결 실패: {type(e).__name__}: {e}",
+            None, pd.DataFrame(), None, None, False, None, ""
+        )
+
+
+def dg_apply_with_approval(
+    plan_state,
+    reviewed_plan,
+    approval_mode,
+    folder,
+    destination,
+    approved,
+    report,
+):
+
+    """일괄 승인 또는 개별 승인 후 기존 수정 엔진을 호출."""
+
+    from dataguard_full_dataset import (
+        prepare_approved_plan,
+        sha256,
+    )
+
+    import tempfile
+
+    try:
+
+        if not approved:
+            raise ValueError("실제 수정 승인 체크박스를 선택하세요.")
+
+        if not plan_state:
+            raise ValueError("먼저 수정계획을 생성하세요.")
+
+        if not report or not folder or not destination:
+            raise ValueError("보고서, 원본 폴더, 저장 폴더를 지정하세요.")
+
+        if sha256(report) != plan_state["report_sha256"]:
+            raise ValueError(
+                "보완결과서 변경 감지: 수정계획을 다시 생성하세요."
+            )
+
+        if str(Path(folder).resolve()) != plan_state["source"]:
+            raise ValueError(
+                "원본 폴더 변경 감지: 수정계획을 다시 생성하세요."
+            )
+
+        with tempfile.TemporaryDirectory(
+            prefix="dg_v13_approval_"
+        ) as temp:
+
+            prepared = prepare_approved_plan(
+                generated_plan=plan_state["path"],
+                reviewed_plan=reviewed_plan,
+                approval_mode=approval_mode,
+                authorized=approved,
+                output_dir=temp,
+                expected_sha256=plan_state["plan_sha256"],
+            )
+
+            result = dg_apply_report_plan(
+                prepared["path"],
+                folder,
+                destination,
+                approved,
+                report,
+            )
+
+        msg, csv_path, state, output_folder, preview = result
+
+        if state:
+
+            audit = prepared["audit"]
+
+            msg = (
+                f'**승인 방식:** '
+                f'{"일괄 승인" if approval_mode == "all" else "개별 승인"}'
+                f' · 승인 작업 {audit["approved_operations"]:,}건'
+                f' · 제외 작업 {audit["excluded_operations"]:,}건\n\n'
+                + msg
+            )
+
+        # 실행 후 재승인이 필요하도록 체크박스 해제
+        return msg, csv_path, state, output_folder, preview, False
+
+    except Exception as e:
+
+        return (
+            f"⑤ 수정 중단: {type(e).__name__}: {e}",
+            "",
+            None,
+            "",
+            pd.DataFrame(columns=["생성된 수정본 파일"]),
+            False,
+        )
+
+
+def dg_clear_generated_plan():
+
+    """보고서/원본 폴더 변경 시 이전 승인 상태 초기화."""
+
+    return (
+        None,
+        None,
+        pd.DataFrame(),
+        None,
+        False,
+        None,
+        "",
+        "입력 변경 감지: 수정계획을 다시 생성하세요.",
+    )
 
 
 def dg_apply_report_plan(plan,folder,destination,approved,report):
@@ -512,22 +695,36 @@ def dg_apply_report_plan(plan,folder,destination,approved,report):
         return ('수정계획 CSV, 원본 폴더, 수정본 저장 기준 폴더를 모두 지정하세요.',
                 '', None, '', pd.DataFrame(columns=['생성된 수정본 파일']))
     try:
-        from dataguard_report_data_editor import apply_plan
+        from csv_row_mapping import resolve_mode
+        is_csv = bool(report and resolve_mode(report) == 'csv_row')
+        if is_csv:
+            from dataguard_csv_report_editor import apply_plan
+        else:
+            from dataguard_report_data_editor import apply_plan
         r = apply_plan(plan, folder, destination, approved, report_file=report)
         c = r['counts']
         created = r.get('created_files', [])
         count = len(created)
         folder_path = str(r['output_dir'])
-        msg = (f'**⑤ 실제 파일 수정 결과** · 생성된 `_1차.json` **{count:,}개** · '
-               f'수정·재검증 완료 **{c["실제 수정·재검증 완료"]:,}건** · '
-               f'보류 {c["수정 보류"]:,}건.  \n\n'
-               f'**수정본 저장 폴더:** `{folder_path}`  \n\n'
-               '아래에서 생성된 파일을 확인하세요. 원본은 변경되지 않았습니다. '
-               '⑥에서 완료 건을 최종 Excel에 반영할 수 있습니다.')
-        if count == 0:
-            msg = ('**⑤ 수정본 생성 0개**: 현재 실행에서 새 `_1차.json`이 만들어지지 않았습니다. '
-                   '수정계획의 기존값 일치, 동일 파일 존재, 원본 폴더 경로를 확인하세요.  \n\n'
-                   f'**확인할 저장 폴더:** `{folder_path}`')
+
+        msg = (
+            f'**⑤ 전체 보완 데이터셋 생성 완료**  \\n'
+            f'원본 전체 파일: {c["원본 전체 파일"]:,}개  \\n'
+            f'보완 전체 파일: {c["보완 전체 파일"]:,}개  \\n'
+            f'실제 수정 파일: {c["실제 수정 파일"]:,}개  \\n'
+            f'원본 복사 파일: {c["원본 복사 파일"]:,}개  \\n'
+            f'수정·재검증 완료: {c["실제 수정·재검증 완료"]:,}건  \\n'
+            f'보류: {c["수정 보류"]:,}건  \\n'
+            f'**저장 폴더:** `{folder_path}`  \\n'
+            '원본 보존 및 전체 파일 수·무결성 확인.'
+        )
+
+        if c["실제 수정 파일"] == 0:
+            msg += (
+                '\\n\\n⚠️ 전체 파일은 생성됐지만 실제 수정 파일은 0개입니다. '
+                '승인 상태와 수정 보류 항목을 확인하세요.'
+            )
+
         preview = pd.DataFrame({'생성된 수정본 파일': created[:200]})
         return msg, str(r['csv']), str(r['csv']), folder_path, preview
     except Exception as e:
@@ -552,16 +749,28 @@ def dg_open_corrected_folder(folder_path):
 def dg_finalize_from_report(report,verified,destination):
     if not report or not verified:return '④ 보완결과서와 ⑤ 재검증 CSV를 지정하세요.',None
     try:
-        from dataguard_report_data_editor import finalize_excel
+        from csv_row_mapping import resolve_mode
         from dataguard_report_data_editor import _project_id, _read_csv, _project_output_root
-        base_dir = _project_output_root(destination or Path.home() / 'Desktop', _project_id(report, _read_csv(verified)))
-        r=finalize_excel(report,verified,base_dir/'보완_1차'/'3.Other_1차')
+        if resolve_mode(report) == 'csv_row':
+            from dataguard_csv_report_editor import finalize_excel
+            project = _project_id(report, [])
+        else:
+            from dataguard_report_data_editor import finalize_excel
+            project = _project_id(report, _read_csv(verified))
+        from dataguard_full_dataset import verify_run
+        run_dir = verify_run(report, verified)
+        r=finalize_excel(report, verified, run_dir)
         import shutil
         import tempfile
         from uuid import uuid4
-        export_root = Path(tempfile.gettempdir()) / 'dataguard_report_exports'
-        export_root.mkdir(parents=True,exist_ok=True)
-        served = export_root / (uuid4().hex[:8] + '_' + Path(r['path']).name)
+        # V1.4: 임시 ID는 파일명이 아니라 폴더명에 적용
+        export_root = (
+            Path(tempfile.gettempdir())
+            / 'dataguard_report_exports'
+            / uuid4().hex
+        )
+        export_root.mkdir(parents=True,exist_ok=False)
+        served = export_root / Path(r['path']).name
         shutil.copy2(r['path'],served)
         return (f'**⑥ 최종 Excel 생성 완료** · 재검증 완료 {r["completed"]:,}건만 반영했습니다. '
                 '기존 보고서와 구문 규칙은 보존했습니다.'),str(served)
@@ -670,8 +879,9 @@ def build_app():
                                       completed_report_state=chatgpt_completed_state)
 
             with gr.Tab('⑤ 실제 데이터 연결 및 수정'):
-                gr.Markdown('④에서 생성한 **보완결과서의 보완 후 상태**를 기준으로 실제 JSON 값을 대조합니다. '
-                            '수정계획을 확인한 뒤 승인한 항목만 원본과 구분되는 `_1차.json`으로 저장합니다.')
+                gr.Markdown('④에서 생성한 **보완결과서의 보완 후 상태**를 기준으로 실제 데이터를 대조합니다. '
+                            '007은 CSV 행/헤더, 그 외는 기존 JSON 방식으로 처리합니다. '
+                            'CSV는 전체 일괄 승인 또는 개별 승인을 지원합니다. 정상 및 보류 데이터도 포함하여 전체 보완 데이터셋을 생성하고 모든 파일명에 `_1차`를 붙입니다.')
                 report_for_edit=gr.File(label='④에서 생성한 보완결과서 Excel',file_types=['.xlsx'],type='filepath')
                 load_completed=gr.Button('④ 보완결과서 불러오기',variant='secondary')
                 load_completed_notice=gr.Markdown('')
@@ -682,26 +892,54 @@ def build_app():
                 browse_notice=gr.Markdown('')
                 destination_dir=gr.Textbox(label='수정본 저장 기준 폴더 (기본값: Windows 바탕화면)',
                     value=str(Path.home() / 'Desktop'),
-                    info='자동 저장: 바탕화면/보완_1차/보완_1차/2.라벨링데이터_1차 (원본과 별도, 파일명 _1차.json)')
+                    info='자동 저장: 바탕화면/보완_1차/보완_1차/2.라벨링데이터_1차 (원본과 별도, 파일명 _1차.json 또는 _1차.csv)')
                 plan_button=gr.Button('보완결과서 내용과 실제 데이터 대조 · 수정계획 생성',variant='primary')
                 plan_notice=gr.Markdown('')
-                plan_csv=gr.File(label='수정계획 CSV (선택 제외할 행만 수정 승인 열에 N 기입)',interactive=False)
-                plan_preview=gr.Dataframe(label='수정계획 미리보기 (최대 40건)',interactive=False)
-                approved_plan=gr.File(label='검토한 수정계획 CSV 업로드',file_types=['.csv'],type='filepath')
-                apply_approval=gr.Checkbox(label='수정계획의 검증된 후보 전체를 확인했고 실제 수정본 생성을 승인합니다. (CSV에서 N으로 표시한 행 제외)',value=False)
-                apply_button=gr.Button('승인된 변경값 적용 · _1차.json 생성 · 재검증',variant='primary')
+                plan_csv=gr.File(label='생성된 수정계획 CSV (일괄 승인 시 재업로드 불필요)',interactive=False)
+                plan_preview=gr.Dataframe(label='수정계획 미리보기 (CSV 최대 200건 / JSON 최대 40건)',interactive=False)
+                generated_plan_state = gr.State(None)
+
+                approval_mode = gr.Radio(
+                    choices=[
+                        ('검증된 수정 후보 전체 일괄 승인', 'all'),
+                        ('CSV를 통한 개별 승인', 'manual'),
+                    ],
+                    value='all',
+                    label='수정계획 승인 방식',
+                )
+
+                gr.Markdown(
+                    '전체 일괄 승인 시 수정계획을 다시 업로드할 필요가 없습니다. '
+                    '제외할 작업이 있을 때만 N 표시한 CSV를 업로드하세요. '
+                    '개별 승인 방식에서는 Y로 승인한 CSV 업로드가 필요합니다.'
+                )
+
+                approved_plan = gr.File(
+                    label='검토한 수정계획 CSV (일괄 승인 시 선택사항)',
+                    file_types=['.csv'],
+                    type='filepath',
+                )
+                apply_approval = gr.Checkbox(
+                    label=(
+                        '수정계획 전체와 컬럼 제거 등 영향 범위를 확인했으며 '
+                        '선택한 승인 방식에 따른 실제 데이터 수정을 승인합니다.'
+                    ),
+                    value=False,
+                )
+                apply_button=gr.Button('승인된 오류 실제 수정 · 전체 보완 데이터셋 생성 · 재검증',variant='primary')
                 apply_notice=gr.Markdown('')
                 gr.Markdown('### 생성된 보완_1차 수정본 확인')
                 corrected_folder=gr.Textbox(label='실제 수정본 저장 폴더 (복사하여 Windows 탐색기에서 열기)',
                     interactive=False,buttons=['copy'],placeholder='수정 후 저장 폴더가 표시됩니다.')
-                corrected_files=gr.Dataframe(label='이번 실행에서 생성된 _1차.json 파일 (최대 200개)',
+                corrected_files=gr.Dataframe(label='전체 보완 데이터셋 파일 목록 (최대 200개)',
                     interactive=False)
                 open_folder_btn=gr.Button('📂 수정본 저장 폴더 열기 (현재 PC)',variant='secondary')
                 open_folder_notice=gr.Markdown('')
                 verified_csv=gr.Textbox(label='수정 결과 기록 CSV 경로 (⑥ 반영용, 직접 확인 가능)',interactive=False,buttons=['copy'])
                 verified_state=gr.State(None)
-                gr.Markdown('**주의:** JSON 단일 필드 변경 중 이전 값과 목표 값이 명확하게 확인된 것만 지원합니다. '
-                            '수정 후보는 자동 승인하지 않습니다. 이름 중복·복합 구조 변경·값 불일치는 확인 대상으로 남깁니다.')
+                gr.Markdown('**주의:** CSV 컬럼 제거는 전체 데이터 행에 영향을 주므로 식별자·참조 의존성을 검토한 뒤 승인하세요. '
+                            '셀 수정은 구문규칙 및 명시적 목표값을 확인할 수 있을 때만 지원합니다. '
+                            '원본/기존 수정본 덮어쓰기 금지. 수정값 불명확 항목은 일괄 승인 대상에서 제외합니다.')
 
             with gr.Tab('⑥ 보완 전후 Excel 최종 반영'):
                 gr.Markdown('⑤에서 실제 수정 및 재검증한 건만 ④ 보완결과서에 완료 상태로 기록합니다. '
@@ -722,11 +960,75 @@ def build_app():
             [chatgpt_completed_state],[report_for_edit,load_completed_notice])
         folder_browse.click(choose_local_folder,[source_dir],[source_dir,browse_notice],concurrency_limit=1)
         source_dir.change(lambda x:x,[source_dir],[folder_shared])
-        plan_button.click(dg_prepare_from_report,
-            [report_for_edit,source_dir],[plan_notice,plan_csv,plan_preview],concurrency_limit=1)
-        apply_button.click(dg_apply_report_plan,
-            [approved_plan,source_dir,destination_dir,apply_approval,report_for_edit],
-            [apply_notice,verified_csv,verified_state,corrected_folder,corrected_files],concurrency_limit=1)
+        plan_button.click(
+            dg_prepare_approval,
+            [report_for_edit, source_dir],
+            [
+                plan_notice, plan_csv, plan_preview,
+                generated_plan_state, approved_plan,
+                apply_approval, verified_state, verified_csv,
+            ],
+            concurrency_limit=1,
+            concurrency_id='dg_stage5',
+        )
+
+        reset_outputs = [
+            generated_plan_state, plan_csv, plan_preview,
+            approved_plan, apply_approval,
+            verified_state, verified_csv, plan_notice,
+        ]
+
+        report_for_edit.change(
+            dg_clear_generated_plan,
+            inputs=None,
+            outputs=reset_outputs,
+        )
+
+        source_dir.change(
+            dg_clear_generated_plan,
+            inputs=None,
+            outputs=reset_outputs,
+        )
+
+        approval_mode.change(
+            lambda: False,
+            inputs=None,
+            outputs=[apply_approval],
+        )
+
+        approved_plan.change(
+            lambda: False,
+            inputs=None,
+            outputs=[apply_approval],
+        )
+
+        destination_dir.change(
+            lambda: False,
+            inputs=None,
+            outputs=[apply_approval],
+        )
+        apply_button.click(
+            dg_apply_with_approval,
+            [
+                generated_plan_state,
+                approved_plan,
+                approval_mode,
+                source_dir,
+                destination_dir,
+                apply_approval,
+                report_for_edit,
+            ],
+            [
+                apply_notice,
+                verified_csv,
+                verified_state,
+                corrected_folder,
+                corrected_files,
+                apply_approval,
+            ],
+            concurrency_limit=1,
+            concurrency_id='dg_stage5',
+        )
         open_folder_btn.click(dg_open_corrected_folder,[corrected_folder],[open_folder_notice])
         import_button.click(
             lambda completed,chosen,verification:(

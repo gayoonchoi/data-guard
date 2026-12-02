@@ -323,6 +323,107 @@ def _normalized_report_stem(name):
     return re.sub(r'[<>:"/\\|?*]', '_', stem).strip(' ._')
 
 
+def final_report_filename(report):
+
+    name = Path(
+        str(report).replace("\\", "/")
+    ).name
+
+    stem = Path(name).stem
+
+    # Gradio 임시 해시 제거
+    stem = re.sub(
+        r"^(?:[0-9a-fA-F]{8}_)+",
+        "",
+        stem
+    )
+
+    # 사업번호, 사업명, 보완차수, 작성일 추출
+    match = re.fullmatch(
+        r"\((?P<project>\d{1,4})\)"
+        r"(?:\(보완_\d+차\))?"
+        r"(?P<body>"
+        r"구문정확성_보완결과서_.+_"
+        r"(?P<round>[1-9]\d*)차_"
+        r"(?:\d{8}|\d{6})"
+        r")"
+        r"(?:"
+        r"_(?:CSV재검증반영|실제데이터수정검증반영)"
+        r"_\d+건"
+        r"(?:_(?:\d{8}_\d{6}_)?[0-9a-fA-F]{4,32})?"
+        r"|_최종반영"
+        r"|_실제데이터보완완료"
+        r"|\s*\(\d+\)"
+        r")*",
+        stem
+    )
+
+    if not match:
+        raise ValueError(
+            "보완결과서 파일명 형식 확인 필요: " + name
+        )
+
+    project = match.group("project").zfill(3)
+    round_no = match.group("round")
+    body = match.group("body")
+
+    filename = (
+        f"({project})(보완_{round_no}차)"
+        f"{body}.xlsx"
+    )
+
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', filename):
+        raise ValueError("지원하지 않는 파일명 문자")
+
+    return filename
+
+
+def save_final_report(workbook, report, output_dir):
+
+    """
+    표준 파일명으로 저장한다.
+    동일 이름이 존재하면 별도 폴더에 저장한다.
+    원본 및 기존 결과서는 덮어쓰지 않는다.
+    """
+
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    filename = final_report_filename(report)
+
+    target = output_dir / filename
+
+    summary = target.with_name(
+        target.stem + "_검증요약.txt"
+    )
+
+    if (
+        target.exists()
+        or summary.exists()
+        or target.resolve() == Path(report).resolve()
+    ):
+
+        run_id = (
+            datetime.now().strftime("%Y%m%d_%H%M%S")
+            + "_" + uuid4().hex[:8]
+        )
+
+        separate_dir = output_dir / f"최종반영_{run_id}"
+
+        separate_dir.mkdir(
+            parents=True,
+            exist_ok=False
+        )
+
+        target = separate_dir / filename
+
+    # 기존 파일 덮어쓰기 방지
+    with target.open("xb") as stream:
+        workbook.save(stream)
+
+    return target
+
+
 def _safe_json_file_index(root):
     """Index only corrected JSON files in a known output tree; no path guessing."""
     index = defaultdict(list)
@@ -502,6 +603,10 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                 # Actual corrected field has been re-read and matched.
                 evidence_ok=False
                 for r in logrows:
+                    if r.get('시트') != ws.title:
+                        continue
+                    if str(r.get('Excel 행')) != str(rowno):
+                        continue
                     try:
                         old_log=json.loads(r.get('보완 전 실제값',''))
                         new_log=json.loads(r.get('보완 후 실제값',''))
@@ -515,8 +620,10 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                     after_cell.value=simple+' 수정 및 재검증 완료'
                     if note_col:ws.cell(rowno,note_col).value='⑤ 수정 이력 및 실제 수정본 값 검증 완료'
                 else:
-                    after_cell.value=simple+' 수정본 값 재검증 완료'
-                    if note_col:ws.cell(rowno,note_col).value='실제 수정본 값 확인 · ⑤ 수정 이력 미확인'
+                    after_cell.value=simple+' 목표값 확인 (⑤ 실제 수정 이력 미확인)'
+                    if note_col:ws.cell(rowno,note_col).value='보완 완료 집계 제외'
+                    counts['수정 이력 미확인'] += 1
+                    continue
                 verified_rows+=1
                 unique=(str(corrected).casefold(),prop,_jsonval(new))
                 checked_keys.add(unique)
@@ -553,16 +660,9 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                                 f'실제 수정본 값 검증 완료 {count}건'
                                 if count else '실제 수정본 보완 완료 확인 0건'
                             )
-        stem=_normalized_report_stem(report.name)
         total=len(checked_keys)
-        target=output_dir/(stem+f'_실제데이터수정검증반영_{total}건.xlsx')
-        if target.exists():
-            suffix=datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:4]
-            target=output_dir/(stem+f'_실제데이터수정검증반영_{total}건_{suffix}.xlsx')
-        if target.resolve()==report.resolve():
-            raise ValueError('원본 Excel은 덮어쓰지 않습니다.')
-        wb.save(target)
-        summary=output_dir/(target.stem+'_검증요약.txt')
+        target=save_final_report(wb, report, output_dir)
+        summary=target.with_name(target.stem+'_검증요약.txt')
         lines=[
             'DataGuard ⑥ 최종 보완결과서 실제 수정본 값 재검증 결과',
             f'입력 보완결과서: {report}',
@@ -584,3 +684,27 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                 'unverified_rows':sum(counts.values())}
     finally:
         wb.close()
+
+
+# DataGuard V1.2 전체 데이터셋 생성 연동
+_apply_plan_v11 = apply_plan
+
+
+def apply_plan(
+    plan_csv,
+    source_folder,
+    destination_parent,
+    authorized,
+    report_file=None,
+):
+    from dataguard_full_dataset import apply_full_dataset
+
+    return apply_full_dataset(
+        _apply_plan_v11,
+        plan_csv,
+        source_folder,
+        destination_parent,
+        authorized,
+        report_file=report_file,
+        mode="json",
+    )

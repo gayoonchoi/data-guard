@@ -19,6 +19,7 @@ import uuid
 import zipfile
 
 import gradio as gr
+from csv_row_mapping import MODES, resolve_mode, prompt_policy
 
 ROOT = Path(__file__).resolve().parent
 LOCAL_RUNS = ROOT / 'local_runs' / 'chatgpt_scripts'
@@ -104,12 +105,12 @@ def recommended_script_name(inspection_file, draft_file, labeling_folder):
     return f"({number.group(1) if number else '사업번호'})오류검증보완_{name}_{rounds.group(1) if rounds else '보완차수'}_{datetime.now():%y%m%d}.py"
 
 
-def make_prompt(inspection_file, draft_file, labeling_folder, extra_request):
+def make_prompt(inspection_file, draft_file, labeling_folder, extra_request, mapping_mode="auto"):
     inspection = _path(inspection_file)
     draft = _path(draft_file)
     folder = (labeling_folder or '').strip()
     filename = recommended_script_name(inspection, draft, folder)
-    result = PROMPT_TEMPLATE + f"""
+    result = PROMPT_TEMPLATE + "\n\n" + prompt_policy(inspection, mapping_mode) + f"""
 
 [사업별 입력 경로]
 - 검사결과서: {inspection or '[검사결과서 경로 입력]'}
@@ -123,9 +124,9 @@ Excel 경로가 Gradio 업로드 임시 경로라면 실행 시 실제 로컬 �
     return result
 
 
-def export_prompt(inspection_file, draft_file, labeling_folder, extra_request):
+def export_prompt(inspection_file, draft_file, labeling_folder, extra_request, mapping_mode="auto"):
     """Always regenerate from current inputs; no stale text or external API."""
-    prompt = make_prompt(inspection_file, draft_file, labeling_folder, extra_request)
+    prompt = make_prompt(inspection_file, draft_file, labeling_folder, extra_request, mapping_mode)
     destination = LOCAL_RUNS / 'prompts' / uuid.uuid4().hex
     destination.mkdir(parents=True, exist_ok=True)
     target = destination / Path(recommended_script_name(_path(inspection_file), _path(draft_file), labeling_folder)).with_suffix('.txt').name
@@ -362,7 +363,7 @@ def run_uploaded_script(uploaded_file, review_state, approved,
 
 # DATAGUARD_CHATGPT_MATERIALS_V02
 
-def collect_materials_for_chatgpt(inspection_file, draft_file, folder_path, per_group, extra_folder_path=None, extra_request=None):
+def collect_materials_for_chatgpt(inspection_file, draft_file, folder_path, per_group, extra_folder_path=None, extra_request=None, mapping_mode="auto"):
     """⑥의 현재 파일/폴더를 복사하여 ChatGPT 전달용 로컬 자료 폴더 구성."""
     try:
         from chatgpt_material_collector import collect_materials
@@ -379,23 +380,30 @@ def collect_materials_for_chatgpt(inspection_file, draft_file, folder_path, per_
         extra = (extra_folder_path or '').strip().strip('\"')
         result = collect_materials(inspection, draft, folder, output_root,
                                    per_group=int(per_group), max_groups=None,
-                                   fallback_dir=Path(extra).expanduser() if extra else None)
+                                   fallback_dir=Path(extra).expanduser() if extra else None,
+                                   mapping_mode=mapping_mode)
         # Replace the collector's legacy prompt with the same current UI template.
         old_prompt = Path(result['prompt'])
         new_prompt = old_prompt.with_name(Path(recommended_script_name(inspection, draft, folder_path)).with_suffix('.txt').name)
-        new_prompt.write_text(make_prompt(inspection, draft, folder_path, extra_request), encoding='utf-8-sig')
+        new_prompt.write_text(make_prompt(inspection, draft, folder_path, extra_request, mapping_mode), encoding='utf-8-sig')
         if old_prompt != new_prompt:
             old_prompt.unlink()
+        csv_mode = result.get('mapping_mode') == 'csv_row'
+        sample_label = '대표 CSV 행 추출' if csv_mode else '실제 라벨링 파일 복사'
         note = (f"**자료 수집 완료** · 검사 오류 {result['inspection_errors']:,}행 · "
                 f"대표 유형 {result['group_count']}개 · "
-                f"실제 라벨링 파일 복사 {result['sample_files']}개 "
+                f"{sample_label} {result['sample_files']}개 "
                 f"(폴더 내 탐색 파일 {result['scanned_files']:,}개)")
         if result.get('fallback_hit'):
-            note += f"\n\n**추가 원본 폴더에서 찾아 복사한 오류 파일: {result['fallback_hit']}개** (검사 당시 자료로 구분)"
-        note += (f"\n\n**자료 수집 전용 (V0.9):** 전체 오류 {result['checked_error_rows']}행 확인 · "
+            note += f"\n\n**추가 원본 폴더에서 확인한 {'오류행' if csv_mode else '오류 파일'}: {result['fallback_hit']}건** (검사 당시 자료로 구분)"
+        note += (f"\n\n**자료 수집 전용 (V1.0):** 전체 오류 {result['checked_error_rows']}행 확인 · "
                  f"최종 폴더 미발견 {result['missing_error_rows']}행 · "
-                 f"매칭 불확실 {result['ambiguous_error_rows']}행. "
+                 f"매칭 불확실/기타 미확인 {result['ambiguous_error_rows']}행. "
                  "보완결과서 원본 및 사본은 수정하지 않았습니다. 미발견은 삭제 확정이 아닙니다.")
+        if csv_mode:
+            note += (f"\n\n**CSV 행 매핑:** 최종 폴더에서 행 확인 {result['valid_error_rows']:,}건 · 헤더 제외 1부터 시작 (Excel +1, iloc -1). "
+                     "샘플은 원본 헤더 + 해당 행이며 실제 오류 재현 여부는 미검증입니다. "
+                     "CSV 행/헤더 자동 수정은 현행 ⑤ JSON 엔진에서 지원하지 않습니다.")
         if result['sample_files'] == 0:
             note += ('\n\n⚠️ 복사 가능한 대표 오류 파일이 없습니다. 확인 로그를 검토해 주세요.')
         if result['group_limit_skipped']:
@@ -493,6 +501,9 @@ def build_script_help_tab(report_input=None, report_download=None, matcher_folde
                             placeholder=r'C:\...\2.라벨링데이터_1차')
         browse = gr.Button('📁 폴더 선택...', variant='secondary', scale=1)
     browse_status = gr.Markdown('')
+    mapping_mode = gr.Radio(label='라벨링데이터 파일명 매핑 방식 (프롬프트·자료 수집 공통)',
+                            choices=MODES, value='auto')
+    mapping_hint = gr.Markdown('자동 설정: 007 사업은 CSV 행 매핑, 그 외 사업은 개별 파일 직접 매칭. CSV 행 매핑은 헤더 제외 1부터 시작 (Excel +1 / iloc -1). 다른 CSV 사업은 직접 CSV 행 방식을 선택하세요.')
     details = gr.Textbox(label='사업별 특이사항 / ChatGPT에 추가 요청할 내용', lines=3,
                          placeholder='예: 파일명에 _1차 접미사. JSON에서 shapes[*].text와 최상위 text 구분.')
     build_prompt_button = gr.Button('ChatGPT 요청 프롬프트 만들기', variant='primary')
@@ -506,7 +517,7 @@ def build_script_help_tab(report_input=None, report_download=None, matcher_folde
     # DATAGUARD_CHATGPT_MATERIALS_V02
     gr.Markdown('---\n### ChatGPT 전달용 자료 폴더 자동 생성')
     gr.Markdown('위에서 선택한 **검사결과서 Excel + 보완결과서 초안 + 라벨링 폴더**를 그대로 이용합니다. '
-                '검사결과서에 오류로 적힌 파일만 찾아 대표 유형별 샘플을 수집합니다. '
+                '선택한 매핑 방식으로 대표 유형별 실제 파일 또는 CSV 행을 수집합니다. '
                 '이미 보완된 파일은 오류가 재현되지 않을 수 있으며, 파일을 찾지 못한 유형은 목록에 기록합니다.')
     # DATAGUARD_CHATGPT_MATERIALS_V03
     gr.Markdown('**선택:** 최종 보완 폴더에서 검사 당시 오류 파일을 찾을 수 없을 때만, 원본 라벨링 폴더를 추가 지정하세요. 출처를 구분하여 복사합니다.')
@@ -572,15 +583,18 @@ def build_script_help_tab(report_input=None, report_download=None, matcher_folde
     if choose_folder is not None:
         browse.click(choose_folder, inputs=[folder], outputs=[folder, browse_status], concurrency_limit=1)
     for button in (build_prompt_button, prompt_download_button):
-        button.click(export_prompt, [inspection, draft, folder, details], [prompt, prompt_download])
-    for component in (inspection, draft, folder, details):
-        component.change(lambda: ('', None), outputs=[prompt, prompt_download])
+        button.click(export_prompt, [inspection, draft, folder, details, mapping_mode], [prompt, prompt_download])
+    for component in (inspection, draft, folder, details, mapping_mode):
+        component.change(lambda: ('', None, '', '', False, '', None), outputs=[prompt, prompt_download, material_status, material_path, zip_consent, zip_status, zip_download])
+    for component in (material_alt_folder, material_count):
+        component.change(lambda: ('', '', False, '', None), outputs=[material_status, material_path, zip_consent, zip_status, zip_download])
+    material_path.change(lambda: (False, '', None), outputs=[zip_consent, zip_status, zip_download])
     if choose_folder is not None:
         material_alt_browse.click(choose_folder, inputs=[material_alt_folder],
                                  outputs=[material_alt_folder, material_alt_status], concurrency_limit=1)
     material_button.click(
         collect_materials_for_chatgpt,
-        inputs=[inspection, draft, folder, material_count, material_alt_folder, details],
+        inputs=[inspection, draft, folder, material_count, material_alt_folder, details, mapping_mode],
         outputs=[material_status, material_path], concurrency_limit=1)
 
     zip_button.click(create_materials_zip, inputs=[material_path, zip_consent],

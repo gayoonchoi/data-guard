@@ -424,7 +424,7 @@ def validate_project_paths(inspection, draft, data_dir, fallback_dir=None):
 
 
 def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
-                      max_groups=None, max_file_mb=5.0, fallback_dir=None):
+                      max_groups=None, max_file_mb=5.0, fallback_dir=None, mapping_mode="auto"):
     """TTA 오류행에 명시된 파일만 대표 유형별 2~3개 수집. 원본 변경 및 외부 전송 없음.
 
     원본 검사결과서의 전체 오류행에서 현재 존재하는 후보를 탐색한다.
@@ -451,6 +451,12 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
             raise ValueError('라벨링 원본 폴더 안에 출력 폴더를 만들 수 없습니다.')
 
     validate_project_paths(inspection, draft, data_dir, fallback_dir)
+    from csv_row_mapping import resolve_mode
+    if resolve_mode(inspection, mapping_mode) == 'csv_row':
+        from chatgpt_csv_materials import collect_csv_materials
+        return collect_csv_materials(inspection, draft, data_dir, output_root,
+                                     per_group=per_group, max_groups=max_groups,
+                                     fallback_dir=fallback_dir)
     index, scanned_count = scan_label_folder(data_dir)
     secondary_index, secondary_count = scan_label_folder(fallback_dir) if fallback_dir else ({}, 0)
     groups = collections.OrderedDict()

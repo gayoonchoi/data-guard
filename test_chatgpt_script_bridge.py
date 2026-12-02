@@ -16,7 +16,7 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'job.py'; p.write_text('import argparse\nprint("hi")\n',encoding='utf-8')
             msg,source,state=b.preview_script(p)
-            self.assertIn('첨부 확인',msg)
+            self.assertIn('파일 검토 완료',msg)
             self.assertIn('print',source)
             self.assertFalse(state['blocked'])
     def test_unsafe_blocked(self):
