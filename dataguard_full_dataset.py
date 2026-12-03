@@ -34,7 +34,9 @@ def scan_files(root):
     if not root.is_dir():
         raise ValueError("라벨링데이터 폴더가 없습니다.")
 
-    for current, dirs, files in os.walk(root, followlinks=False):
+    def scan_error(exc):
+        raise exc
+    for current, dirs, files in os.walk(root, followlinks=False,onerror=scan_error):
         current = Path(current)
 
         for name in dirs + files:
@@ -120,10 +122,12 @@ def check_json_plan(
     """
     from dataguard_report_data_editor import make_plan
 
+    _, supplied = read_csv(plan_csv)
+    policy = any(r.get("제외 정책")=="Y" for r in supplied)
     regenerated = make_plan(
         report_file,
         source_root,
-        workdir,
+        workdir, exclude_missing=policy,
     )
 
     cols1, supplied = read_csv(plan_csv)
@@ -389,6 +393,26 @@ def apply_full_dataset(
         counts = result["counts"]
 
         success = counts.get("실제 수정·재검증 완료", 0)
+        if mode == 'json':
+            from dataguard_report_data_editor import EXCLUDED, EXISTING, _index_files, _resolve, _read_json, _locate, _array_rules, _array_spec, _array_value_ok
+            cols, log_rows = read_csv(log)
+            final_index = _index_files(staged_label)
+            excluded_rows = [r for r in log_rows if r.get('처리 상태')==EXCLUDED]
+            for r in excluded_rows:
+                if _resolve(final_index,r['파일명'])[1]!='실제 파일 미발견':
+                    raise ValueError('제외 대상이 보완 데이터셋에 존재합니다.')
+            counts['파일 제외·재검증 완료']=len(excluded_rows)
+            counts['제외 파일']=len({r['파일명'] for r in excluded_rows})
+            existing_rows=[r for r in log_rows if r.get('처리 상태')==EXISTING]
+            rules=_array_rules(report_file)
+            for r in existing_rows:
+                target=Path(r['저장 파일']).resolve()
+                # Log paths have already been rewritten to final root; validate staged copy.
+                target=staged_root / target.relative_to(final_root)
+                parent,key=_locate(_read_json(target),r['프로퍼티']);value=parent[key]
+                if not _array_value_ok(value,_array_spec(rules,r)) or value!=json.loads(r['보완 후 실제값']): raise ValueError('기존 보완값 재검증 실패')
+            counts['기존 보완값·재검증 완료']=len(existing_rows)
+            success += len(excluded_rows)+len(existing_rows)
 
         if total_json_errors is not None:
             counts["수정 보류"] = max(

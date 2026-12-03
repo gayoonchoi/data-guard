@@ -485,7 +485,7 @@ def inspect_before_after(inspection_file, source_mode, folder_path, zip_file,
     except Exception as exc:
         return f'보완 전후 검토 실패: {type(exc).__name__}: {exc}', empty, None, None
 
-def dg_prepare_from_report(report,folder):
+def dg_prepare_from_report(report,folder,exclude_missing=False):
     if not report or not folder:
         return '④ 보완결과서 Excel과 실제 라벨링 데이터 폴더를 지정하세요.',None,pd.DataFrame()
     try:
@@ -498,7 +498,8 @@ def dg_prepare_from_report(report,folder):
         from datetime import datetime
         from uuid import uuid4
         root=Path(__file__).resolve().parent/'local_runs'/'report_edit_plans'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:6])
-        r=make_plan(report,folder,root)
+        if is_csv and exclude_missing: raise ValueError('CSV 행 식별자 사업은 파일 제외 정책을 지원하지 않습니다.')
+        r=make_plan(report,folder,root) if is_csv else make_plan(report,folder,root,exclude_missing=exclude_missing)
         c=r['counts']
         return (f'**수정계획 생성 완료** · 보고서 오류행 {c["전체 오류행"]:,}건 · '
                 f'수정 후보 오류행 {c["수정 후보"]:,}건 · 확인 필요 {c["확인 필요"]:,}건.  '
@@ -510,7 +511,7 @@ def dg_prepare_from_report(report,folder):
 
 
 
-def dg_prepare_approval(report, folder):
+def dg_prepare_approval(report, folder, exclude_missing=False):
     """생성한 수정계획을 세션 상태에 자동 연결한다."""
 
     from dataguard_full_dataset import sha256, read_csv
@@ -519,7 +520,7 @@ def dg_prepare_approval(report, folder):
 
         report_hash = sha256(report) if report else None
 
-        msg, plan, preview = dg_prepare_from_report(report, folder)
+        msg, plan, preview = dg_prepare_from_report(report, folder, exclude_missing)
 
         if not plan:
             return msg, None, preview, None, None, False, None, ""
@@ -562,6 +563,8 @@ def dg_prepare_approval(report, folder):
 
             preview = pd.DataFrame(rows[:200])
 
+        if not resolve_mode(report) == 'csv_row':
+            msg += f"\n\n**파일 제외 승인 후보: {sum(r.get('처리 유형')=='EXCLUDE_FILE' for r in candidates)}건** (이미 제외된 파일만 확인)"
         msg += (
             f"\n\n**일괄 승인 대상: {len(candidates):,}건**  \n"
             "전체 일괄 승인 시 수정계획 CSV 재업로드는 필요하지 않습니다. "
@@ -719,7 +722,9 @@ def dg_apply_report_plan(plan,folder,destination,approved,report):
             '원본 보존 및 전체 파일 수·무결성 확인.'
         )
 
-        if c["실제 수정 파일"] == 0:
+        msg += f'\n\n파일 제외·재검증 완료: {c.get("파일 제외·재검증 완료",0):,}건 · 제외 파일: {c.get("제외 파일",0):,}개'
+        msg += f'\n기존 보완값·재검증 완료: {c.get("기존 보완값·재검증 완료",0):,}건'
+        if c["실제 수정 파일"] == 0 and not c.get("파일 제외·재검증 완료",0) and not c.get("기존 보완값·재검증 완료",0):
             msg += (
                 '\\n\\n⚠️ 전체 파일은 생성됐지만 실제 수정 파일은 0개입니다. '
                 '승인 상태와 수정 보류 항목을 확인하세요.'
@@ -893,6 +898,7 @@ def build_app():
                 destination_dir=gr.Textbox(label='수정본 저장 기준 폴더 (기본값: Windows 바탕화면)',
                     value=str(Path.home() / 'Desktop'),
                     info='자동 저장: 바탕화면/보완_1차/보완_1차/2.라벨링데이터_1차 (원본과 별도, 파일명 _1차.json 또는 _1차.csv)')
+                exclude_missing=gr.Checkbox(label="최종 보완 폴더임을 확인했으며, 삭제·제외 제안 파일의 미존재를 제외 보완 후보로 인정합니다 (JSON 전용)",value=False)
                 plan_button=gr.Button('보완결과서 내용과 실제 데이터 대조 · 수정계획 생성',variant='primary')
                 plan_notice=gr.Markdown('')
                 plan_csv=gr.File(label='생성된 수정계획 CSV (일괄 승인 시 재업로드 불필요)',interactive=False)
@@ -922,7 +928,7 @@ def build_app():
                 apply_approval = gr.Checkbox(
                     label=(
                         '수정계획 전체와 컬럼 제거 등 영향 범위를 확인했으며 '
-                        '선택한 승인 방식에 따른 실제 데이터 수정을 승인합니다.'
+                        '선택한 승인 방식에 따른 실제 데이터 수정 및 파일 제외 확인을 승인합니다.'
                     ),
                     value=False,
                 )
@@ -962,7 +968,7 @@ def build_app():
         source_dir.change(lambda x:x,[source_dir],[folder_shared])
         plan_button.click(
             dg_prepare_approval,
-            [report_for_edit, source_dir],
+            [report_for_edit, source_dir, exclude_missing],
             [
                 plan_notice, plan_csv, plan_preview,
                 generated_plan_state, approved_plan,
@@ -989,6 +995,8 @@ def build_app():
             inputs=None,
             outputs=reset_outputs,
         )
+
+        exclude_missing.change(dg_clear_generated_plan, inputs=None, outputs=reset_outputs)
 
         approval_mode.change(
             lambda: False,

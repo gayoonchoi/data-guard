@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -16,7 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 import openpyxl
 
-COLUMNS = ['시트','Excel 행','파일명','오류 유형','프로퍼티','보완 전','보완 후','기존값(JSON)','수정값(JSON)','현재 상태','수정 승인','실제 파일']
+COLUMNS = ['시트','Excel 행','파일명','오류 유형','프로퍼티','보완 전','보완 후','기존값(JSON)','수정값(JSON)','현재 상태','수정 승인','실제 파일','처리 유형','제외 정책']
 LOG_COLUMNS=['시트','Excel 행','파일명','프로퍼티','처리 상태','보완 전 실제값','보완 후 실제값','저장 파일','설명']
 PATH_PATTERN=re.compile(r'[A-Za-z_][\w-]*(?:\[\d+\]|\.[A-Za-z_][\w-]*|\[\d+\])*')
 TOKENS=re.compile(r'([A-Za-z_][\w-]*)|\[(\d+)\]')
@@ -82,26 +83,111 @@ def _read_csv(path):
         return list(csv.DictReader(f))
 
 
+EXCLUDED = '파일 제외·재검증 완료'
+EXISTING = '기존 보완값·재검증 완료'
+
+def _array_rules(report):
+    """Read only unambiguous array / item rules in inspection-rule sheets."""
+    out={}
+    wb=openpyxl.load_workbook(report,read_only=True,data_only=True)
+    try:
+        for ws in wb:
+            m=re.fullmatch(r'(\d+)\. 검사 구문규칙',ws.title)
+            if not m: continue
+            stack=[]; entries={}
+            for r in ws.iter_rows(min_row=3,values_only=True):
+                if len(r)<12: continue
+                names=[(i,str(x).strip()) for i,x in enumerate(r[:4]) if x is not None]
+                if len(names)!=1: continue
+                i,name=names[0]
+                if i>len(stack): continue
+                stack=stack[:i]+[name]
+                entries[tuple(stack)]=tuple(r[4:12])
+            for path,rule in entries.items():
+                if rule[0]!='array' or rule[3] is None: continue
+                children={k[len(path):]:v for k,v in entries.items() if len(k)>len(path) and k[:len(path)]==path}
+                out[(m[1],'.'.join(path))]=(rule,children)
+    finally: wb.close()
+    return out
+
+def _array_value_ok(value,spec):
+    """Validate only supported explicit constraints; unknown rules fail closed."""
+    import math
+    def valid(v,rule):
+        typ,required,allowed,lo,hi,pattern,other,nullable=rule
+        if v is None: return nullable=='Y'
+        types={'array':list,'object':dict,'string':str,'number':(int,float),'integer':int,'boolean':bool}
+        if typ not in types or not isinstance(v,types[typ]) or (typ in ('number','integer') and isinstance(v,bool)): return False
+        if typ in ('number','integer') and not math.isfinite(v): return False
+        if other not in (None,'',False,'false'): return False
+        if other in (False,'false') and typ!='object': return False
+        if allowed not in (None,''): return False
+        if pattern and (not isinstance(v,str) or re.fullmatch(str(pattern),v) is None): return False
+        measure=len(v) if typ in ('array','string') else v
+        if lo is not None and (not isinstance(measure,(int,float)) or measure<float(lo)): return False
+        if hi is not None and (not isinstance(measure,(int,float)) or measure>float(hi)): return False
+        return True
+    try:
+        rule,children=spec
+        if not valid(value,rule): return False
+        if not children: return False # element schema unknown
+        item=children.get(('{}',))
+        if not item or any(k!=('{}',) and (len(k)!=2 or k[0]!='{}') for k in children): return False
+        fields={k[1]:v for k,v in children.items() if len(k)==2}
+        for obj in value:
+            if not valid(obj,item) or not isinstance(obj,dict): return False
+            if item[6] in (False,'false') and set(obj)-set(fields): return False
+            for name,r in fields.items():
+                if name not in obj:
+                    if r[1]=='Y': return False
+                elif not valid(obj[name],r): return False
+        return True
+    except (TypeError,ValueError,OverflowError,re.error): return False
+
+def _array_spec(rules,rec):
+    m=re.match(r'(\d+)\.',rec.get('시트',''))
+    return rules.get((m[1],rec.get('프로퍼티'))) if m else None
+
+def _array_error(rec):
+    return rec.get('오류 유형')=='value 유효범위 오류' and str(rec.get('보완 전','')).strip()=='검사 당시 오류: []'
+
+
+def _base_name(name):
+    f=Path(str(name).replace('\\','/')).name
+    q=Path(f)
+    return (re.sub(r'_\d+차$', '', q.stem)+q.suffix).casefold()
+
+def _exclusion_candidate(rec):
+    name=str(rec.get('파일명','')).strip()
+    return (Path(name.replace('\\','/')).suffix.lower()=='.json'
+            and not any(c in name for c in '*?<>|')
+            and bool(rec.get('프로퍼티'))
+            and bool(re.search(r'삭제|제외',rec.get('보완 후',''))))
+
 def _index_files(directory, exclude=None):
     directory=Path(directory).resolve()
     if not directory.is_dir():raise ValueError('실제 라벨링 데이터 폴더가 없습니다.')
     files=defaultdict(list)
     exclude=Path(exclude).resolve() if exclude else None
-    for p in directory.rglob('*'):
-        # Never treat previously generated corrected files as source files.
+    from dataguard_full_dataset import scan_files
+    for p in scan_files(directory).values():
         if exclude and (p == exclude or exclude in p.parents):
             continue
-        if p.is_file() and p.suffix.lower()=='.json' and not p.is_symlink():
-            files[p.name.casefold()].append(p)
+        if p.suffix.lower()=='.json':
+            files[_base_name(p.name)].append(p)
     return files
 
 
 def _resolve(files,name):
-    name=Path(str(name or '').replace('\\','/')).name
-    candidates=files.get(name.casefold(),[])
-    if len(candidates)==1:return candidates[0],''
+    raw=str(name or '').replace('\\','/').strip()
+    candidates=files.get(_base_name(raw),[])
     if not candidates:return None,'실제 파일 미발견'
-    return None,'동일 파일명 중복 · 수동 확인 필요'
+    if len(candidates)!=1:return None,'동일 파일명 중복 · 수동 확인 필요'
+    candidate=candidates[0]
+    parts=raw.split('/')[:-1]
+    if parts and tuple(x.casefold() for x in candidate.parent.parts[-len(parts):])!=tuple(x.casefold() for x in parts):
+        return None,'상대경로 불일치 · 수동 확인 필요'
+    return candidate,''
 
 
 def _rows(report):
@@ -126,17 +212,37 @@ def _rows(report):
     finally:wb.close()
 
 
-def make_plan(report,source_folder,output_dir):
+def make_plan(report,source_folder,output_dir,exclude_missing=False):
     report=Path(report)
     if not report.is_file():raise ValueError('④에서 생성한 보완결과서 Excel 파일을 선택하세요.')
     output_dir=Path(output_dir);output_dir.mkdir(parents=True,exist_ok=True)
+    if exclude_missing and Path(source_folder).resolve().name != '2.라벨링데이터_1차':
+        raise ValueError('파일 제외 정책은 확인된 2.라벨링데이터_1차 폴더에서만 사용하세요.')
     index=_index_files(source_folder);rows=[];counts=Counter();json_cache={}
+    if exclude_missing and not index:
+        raise ValueError('빈 JSON 폴더에서는 제외 판정할 수 없습니다.')
+    rules=_array_rules(report)
     for rec in _rows(report):
         record={**rec,'기존값(JSON)':'','수정값(JSON)':'','현재 상태':'','수정 승인':'','실제 파일':''}
         src,issue=_resolve(index,rec['파일명'])
-        if issue:record['현재 상태']=issue;counts[issue]+=1;rows.append(record);continue
+        record['처리 유형']='UPDATE_VALUE'
+        record['제외 정책']='Y' if exclude_missing else 'N'
+        if issue:
+            if issue=='실제 파일 미발견' and exclude_missing and _exclusion_candidate(rec):
+                record['처리 유형']='EXCLUDE_FILE'
+                issue='수정 후보 · 승인 대기'
+            else: record['처리 유형']='HOLD'
+            record['현재 상태']=issue;counts[issue]+=1;rows.append(record);continue
         record['실제 파일']=str(src)
         try:
+            spec=_array_spec(rules,rec)
+            if _array_error(rec) and spec:
+                if src not in json_cache: json_cache[src]=_read_json(src)
+                parent,key=_locate(json_cache[src],rec['프로퍼티']);current=_get(parent,key)
+                if _array_value_ok(current,spec):
+                    record.update({'처리 유형':'ALREADY_CORRECTED','기존값(JSON)':'[]','수정값(JSON)':_jsonval(current),'현재 상태':'수정 후보 · 승인 대기'})
+                    counts[record['현재 상태']]+=1;rows.append(record);continue
+                raise ValueError('필수 배열 또는 하위 항목 규칙 미충족 · 실제값 확인 필요')
             target=_parse_changes(rec['보완 전'],rec['보완 후'])
             if not target:raise ValueError('보완 후 상태에 이전값 → 목표값이 명확하지 않음')
             old,new=target
@@ -220,6 +326,7 @@ def apply_plan(plan_csv,source_folder,destination_parent,authorized,report_file=
     index=_index_files(source_root, exclude=destination_parent)
 
     logs=[];groups=defaultdict(list)
+    rules=_array_rules(report_file) if report_file else {}
     for rec in rows:
         # The UI checkbox explicitly approves all verified candidates.
         # A per-row N/NO in CSV overrides this approval and excludes the row.
@@ -229,9 +336,23 @@ def apply_plan(plan_csv,source_folder,destination_parent,authorized,report_file=
             logs.append({**rec,'처리 상태':'수정 보류','설명':'알 수 없는 수정 승인 값: '+decision})
             continue
         if rec.get('현재 상태')!='수정 후보 · 승인 대기':continue
+        if rec.get('처리 유형')=='EXCLUDE_FILE':
+            if (decision=='Y' and rec.get('제외 정책')=='Y'
+                and source_root.name=='2.라벨링데이터_1차' and index
+                and _exclusion_candidate(rec) and _resolve(index,rec['파일명'])[1]=='실제 파일 미발견'):
+                logs.append({**rec,'처리 상태':EXCLUDED,'설명':'담당자 승인 · 보완 폴더 내 원본명 및 회차명 미존재 확인 (물리 삭제 작업 없음)'})
+            continue
         src,issue=_resolve(index,rec.get('파일명',''))
         if issue:
             logs.append({**rec,'처리 상태':issue,'설명':'수정하지 않음'});continue
+        if rec.get('처리 유형')=='ALREADY_CORRECTED':
+            try:
+                if decision!='Y': continue
+                parent,key=_locate(_read_json(src),rec['프로퍼티']);current=_get(parent,key)
+                if not (_array_error(rec) and _array_value_ok(current,_array_spec(rules,rec)) and current==json.loads(rec['수정값(JSON)'])): raise ValueError('기존 보완값 변경 또는 규칙 불충족')
+                logs.append({**rec,'처리 상태':EXISTING,'보완 전 실제값':'[]','보완 후 실제값':_jsonval(current),'저장 파일':str(_safe_output_path(destination_parent,source_root,src)),'설명':'기존 보완값 확인 · 원본 복사 예정'})
+            except Exception as e: logs.append({**rec,'처리 상태':'수정 보류','설명':str(e)})
+            continue
         groups[src].append(rec)
     success=0;written=0;created_files=[]
     for src,recs in groups.items():
@@ -516,6 +637,17 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
         label_root = (output_dir / '2.라벨링데이터_1차').resolve()
     index = _safe_json_file_index(label_root)
     logs = _load_successful_logs(verified_csv)
+    excluded={}; existing={}; rules=_array_rules(report)
+    if verified_csv and any(r.get('처리 상태') in (EXCLUDED,EXISTING) for r in _read_csv(verified_csv)):
+        from dataguard_full_dataset import verify_run
+        other=verify_run(report,verified_csv)
+        if label_root != (other.parent/'2.라벨링데이터_1차').resolve():
+            raise ValueError('제외 검증 폴더 불일치')
+        approved={(r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']) for r in _read_csv(other/'승인된_수정계획.csv') if r.get('처리 유형')=='EXCLUDE_FILE' and r.get('수정 승인')=='Y' and r.get('제외 정책')=='Y'}
+        excluded={ (r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']):r for r in _read_csv(verified_csv) if r.get('처리 상태')==EXCLUDED and (r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']) in approved}
+        approved_existing={(r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']):r for r in _read_csv(other/'승인된_수정계획.csv') if r.get('처리 유형')=='ALREADY_CORRECTED' and r.get('수정 승인')=='Y'}
+        existing={(r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']):r for r in _read_csv(verified_csv) if r.get('처리 상태')==EXISTING and (r['시트'],str(r['Excel 행']),r['파일명'],r['프로퍼티']) in approved_existing}
+        exclusion_index=_index_files(label_root)
     json_cache = {}
     checked_keys = set()
     by_sheet = defaultdict(set)
@@ -559,6 +691,30 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                 cleaned_before=_clean_before_status(before)
                 if cleaned_before != before:
                     before_cell.value=cleaned_before
+                if (ws.title,str(rowno),str(file_name),prop) in excluded and _resolve(exclusion_index,file_name)[1]=='실제 파일 미발견':
+                    after_cell.value='구문규칙 충족 불가로 해당 파일 삭제·제외 (재검증 완료)'
+                    if note_col: ws.cell(rowno,note_col).value='담당자 승인 · 최종 보완 데이터셋 미존재 확인'
+                    unique=('EXCLUDE_FILE',_base_name(file_name),prop)
+                    checked_keys.add(unique);by_sheet[ws.title].add(unique);log_verified_keys.add(unique)
+                    verified_rows+=1
+                    continue
+                identity=(ws.title,str(rowno),str(file_name),prop)
+                if identity in existing:
+                    ev=existing[identity]; target=Path(ev['저장 파일']).resolve()
+                    try:
+                        if not target.is_relative_to(label_root) or not target.is_file(): raise ValueError('수정본 누락')
+                        if target not in json_cache: json_cache[target]=_read_json(target)
+                        parent,key=_locate(json_cache[target],prop);current=_get(parent,key)
+                        if not _array_value_ok(current,_array_spec(rules,{'시트':ws.title,'프로퍼티':prop})) or current!=json.loads(ev['보완 후 실제값']): raise ValueError('배열 재검증 실패')
+                        after_cell.value=f'유효한 어절/배열 요소 {len(current)}개 확인: '+_jsonval(current)+' (기존 보완값 재검증 완료)'
+                        if len(after_cell.value)>32767: after_cell.value=f'유효한 배열 요소 {len(current)}개 확인 (기존 보완값 재검증 완료 · 실제값은 검증로그 참조)'
+                        if note_col: ws.cell(rowno,note_col).value='기존 보완 데이터의 배열 및 하위 항목 규칙 확인 · 본 프로그램의 직접 수정 아님'
+                        unique=(str(target).casefold(),prop,_jsonval(current));checked_keys.add(unique);by_sheet[ws.title].add(unique);log_verified_keys.add(unique);valid_files.add(str(target));verified_rows+=1
+                    except Exception as e:
+                        after_cell.value='기존 보완값 확인 필요 (재검증 미완료)'
+                        if note_col: ws.cell(rowno,note_col).value=str(e)[:180]
+                        counts['기존 보완값 확인 실패']+=1
+                    continue
                 if not expected or not prop:
                     after_cell.value='수정 목표값 확인 필요 (재검증 미완료)'
                     if note_col:
@@ -657,7 +813,7 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
                         if label in kind_counts:
                             count=kind_counts[label]
                             ws.cell(cells[0].row,7).value=(
-                                f'실제 수정본 값 검증 완료 {count}건'
+                                f'값 수정·파일 제외 재검증 완료 {count}건'
                                 if count else '실제 수정본 보완 완료 확인 0건'
                             )
         total=len(checked_keys)
@@ -673,7 +829,8 @@ def finalize_excel(report, verified_csv, output_dir, corrected_dir=None):
             f'확인된 수정본 파일: {len(valid_files)}개',
             f'⑤ 수정 이력까지 확인된 고유 항목: {len(log_verified_keys)}건',
             '고유 보완 건수는 수정본 파일+JSON 프로퍼티+목표값의 조합 기준',
-            '파일 미발견·실제값 불일치 행은 보완 완료에 포함하지 않았습니다.',
+            f'승인된 파일 제외 고유 항목: {sum(k[0]=="EXCLUDE_FILE" for k in checked_keys)}건',
+            '승인되지 않은 파일 미발견·실제값 불일치 행은 완료에 포함하지 않았습니다.',
         ]
         lines.extend(f'{key}: {count}행' for key,count in sorted(counts.items()))
         summary.write_text('\n'.join(lines)+'\n',encoding='utf-8-sig')
