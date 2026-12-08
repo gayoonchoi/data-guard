@@ -68,6 +68,7 @@ def build_local(template, destination, project_name, groups, when, round_no, row
     summary.column_dimensions['A'].width=85
     for c in 'BCDEFG':summary.column_dimensions[c].width=16
 
+    detail_alignment = Alignment(vertical='center',wrap_text=True)
     for idx,g in enumerate(groups,start=1):
         ov=wb[f'{idx}. 보완 종합 현황']
         ov['B5']=g['name']
@@ -105,7 +106,7 @@ def build_local(template, destination, project_name, groups, when, round_no, row
             for row_idx in range(header_row+1,header_row+1+len(entries)):
                 ws.row_dimensions[row_idx].height=32
                 for col_idx in (4,5,6):
-                    ws.cell(row_idx,col_idx).alignment=Alignment(vertical='center',wrap_text=True)
+                    ws.cell(row_idx,col_idx).alignment=detail_alignment
             ws.freeze_panes=f'A{header_row+1}'
 
         for which,tab in [('company','구축기업 구문규칙'),('inspection','검사 구문규칙')]:
@@ -143,16 +144,30 @@ def build_local(template, destination, project_name, groups, when, round_no, row
                 ws.column_dimensions[letter(col)].width=(46 if col>=len(rule_matrix[1])-1 else 17)
             ws.freeze_panes='A3'
 
-    # Remove all template notes/comments and normalize ALL text to black.
+    # Normalize each distinct font once, instead of copying/hashing a Font for
+    # every detail cell. StyleArray is per-cell in openpyxl; copy it before
+    # altering fontId to avoid changing template cells sharing a style array.
+    from openpyxl.styles.cell_style import StyleArray
+    normalized_font_ids = {}
     for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for c in row:
-                if c.__class__.__name__=='MergedCell':continue
-                if c.comment is not None:c.comment=None
-                if c.value is not None or c.has_style:
-                    current=copy(c.font)
-                    current.color='000000'
-                    c.font=current
+        # Keep the same worksheet bounds as the previous generator.
+        for c in (cell for row in ws.iter_rows() for cell in row):
+            if c.__class__.__name__ == 'MergedCell':
+                continue
+            if c.comment is not None:
+                c.comment = None
+            if c.value is None and not c.has_style:
+                continue
+            old_id = c._style.fontId if c._style is not None else 0
+            if old_id not in normalized_font_ids:
+                font = copy(wb._fonts[old_id])
+                font.color = '000000'
+                normalized_font_ids[old_id] = wb._fonts.add(font)
+            new_id = normalized_font_ids[old_id]
+            if old_id != new_id:
+                style = copy(c._style) if c._style is not None else StyleArray()
+                style.fontId = new_id
+                c._style = style
     # Dark title bars must remain dark, with white text for legibility.
     # This runs AFTER global black font normalization, so no title is reverted.
     def apply_dark(ws, rowno, startcol, endcol):

@@ -1,0 +1,6 @@
+full counts 232161
+benchmark rows 5066
+old build 11.4 style 1.38 total 12.79
+new build 4.71 style 1.02 total 5.73
+different xml members []
+PASS: workbook, style, worksheet XML byte-for-byte identical

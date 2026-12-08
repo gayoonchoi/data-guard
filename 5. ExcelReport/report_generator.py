@@ -415,7 +415,7 @@ def _issue_row(kind, source, cells, rule_matrix):
 
 
 
-def _style_like_uploaded_sample(report_path, template_path, inspection_path):
+def _style_like_uploaded_sample(report_path, template_path, inspection_path, progress=None):
     """First apply the report template, then EXACTLY copy original rule worksheets.
 
     The Excel worksheet copy MUST run last: later style engines could overwrite
@@ -437,6 +437,9 @@ def _style_like_uploaded_sample(report_path, template_path, inspection_path):
     else:
         styled = apply_fn(report_path, template_path)
 
+    if progress is not None:
+        progress(4, "원본 구문규칙 시트 복원 중")
+
     # No other workbook formatting is allowed AFTER this call.
     copier_path = ROOT / "rule_sheet_copy_exact.py"
     copier_spec = importlib.util.spec_from_file_location("dataguard_rule_copy_exact", copier_path)
@@ -446,7 +449,7 @@ def _style_like_uploaded_sample(report_path, template_path, inspection_path):
 
 
 def generate_report(inspection_file, output_path=None, template_path=None,
-                    round_no=1, project_id=None):
+                    round_no=1, project_id=None, progress=None):
     inputfile=Path(inspection_file)
     if not inputfile.is_file():raise FileNotFoundError(inputfile)
     if int(round_no)<1 or int(round_no)>99:raise ValueError('보완 단계는 1~99차만 허용합니다.')
@@ -460,9 +463,15 @@ def generate_report(inspection_file, output_path=None, template_path=None,
         raise ValueError(f'사업 ID 불일치: 파일명 {known_id}, 지정값 {project_id}')
     template=Path(template_path) if template_path else TEMPLATE
     if not template.is_file():raise FileNotFoundError(f'보완결과서 표준양식이 없습니다: {template}')
+    if progress is not None:
+        progress(0, "검사결과서 열기 및 기본 정보 확인 중")
     reader=WorkbookReader(inputfile)
     try:
+        if progress is not None:
+            progress(1, "구문규칙 및 오류 목록 추출 중")
         groups=extract_all(reader)
+        if progress is not None:
+            progress(2, f"{len(groups)}개 그룹 추출 완료 · 보완결과서 Excel 작성 중")
         project_name=re.sub(r'\s*\([^()]*\)\s*$', '',groups[0]['name']).strip()
         when=datetime.now().strftime('%Y-%m-%d')
         stamp=datetime.now().strftime('%y%m%d')
@@ -484,7 +493,9 @@ def generate_report(inspection_file, output_path=None, template_path=None,
             spec.loader.exec_module(local_module)
             build_local = local_module.build_local
             build_local(template, dest, project_name, groups, when, round_no, _issue_row)
-            dest = _style_like_uploaded_sample(dest, template, inputfile)
+            if progress is not None:
+                progress(3, "Excel 작성 완료 · 표준양식 및 서식 적용 중")
+            dest = _style_like_uploaded_sample(dest, template, inputfile, progress=progress)
             total=sum(sum(len(v) for v in g['errors'].values()) for g in groups)
             conflicts=sum(len(g['differences']) for g in groups)
             return {'path':str(dest),'project_id':known_id,'project_name':project_name,
@@ -498,7 +509,9 @@ def generate_report(inspection_file, output_path=None, template_path=None,
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
         builder.create_report(template, dest, project_name, groups, when, round_no, _issue_row)
-        dest = _style_like_uploaded_sample(dest, template, inputfile)
+        if progress is not None:
+            progress(3, "Excel 작성 완료 · 표준양식 및 서식 적용 중")
+        dest = _style_like_uploaded_sample(dest, template, inputfile, progress=progress)
         total=sum(sum(len(v) for v in g['errors'].values()) for g in groups)
         conflicts=sum(len(g['differences']) for g in groups)
         return {'path':str(dest),'project_id':known_id,'project_name':project_name,

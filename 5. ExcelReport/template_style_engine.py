@@ -11,6 +11,7 @@ counts, issue details and workbook sheet names.
 from __future__ import annotations
 
 from pathlib import Path
+from io import BytesIO
 from tempfile import NamedTemporaryFile
 from zipfile import ZipFile
 import os
@@ -130,6 +131,25 @@ def _find_header(root, kind):
     return 6 if kind == "파일 보완 목록" else 5
 
 
+def _find_header_bytes(raw, kind):
+    """Read at most the header rows; avoid building a huge detail-sheet XML tree."""
+    for _, row in ET.iterparse(BytesIO(raw), events=('end',)):
+        if row.tag != X + 'row':
+            continue
+        idx = int(row.get('r'))
+        if idx > 40:
+            break
+        if idx > 2:
+            for cell in row.findall(X + 'c'):
+                if cell.get('r') != 'A' + str(idx):
+                    continue
+                inline = cell.find(X + 'is')
+                if inline is not None and ''.join(inline.itertext()) in ('파일명', '파일경로'):
+                    return idx
+        row.clear()
+    return 6 if kind == '파일 보완 목록' else 5
+
+
 def _new_cols(source_cols, kind, output_rule_width=0, prefix=""):
     if source_cols is None:
         return None
@@ -156,8 +176,10 @@ def _set_attr(raw, name, value):
     bname=name.encode('ascii')
     pat=rb'\s+'+bname+rb'="[^"]*"'
     repl=b' '+bname+b'="'+str(value).encode('ascii')+b'"'
-    return (re.sub(pat, repl, raw, count=1) if re.search(pat,raw) else
-            (raw[:-2].rstrip()+repl+b'/>' if raw.endswith(b'/>') else raw[:-1]+repl+b'>'))
+    updated, count = re.subn(pat, repl, raw, count=1)
+    if count:
+        return updated
+    return raw[:-2].rstrip()+repl+b'/>' if raw.endswith(b'/>') else raw[:-1]+repl+b'>' 
 
 
 def _restore_template_merges(raw, kind):
@@ -251,6 +273,8 @@ def _restore_rule_title_merges(raw, required):
 
 def _patch_sheet_bytes(raw, name, kind, styles, heights, source_cols, header, rule_width, title_merges=None):
     # Preserve EVERY original value/formula/text byte: touch XML opening tags only.
+    detail = kind in ('파일 보완 목록', '구조 보완 목록', '형식 보완 목록')
+    body_styles = {}
     def fix_cell(m):
         tag=m.group(0)
         pos=re.search(rb'\sr="([A-Z]+[0-9]+)"',tag)
@@ -259,7 +283,12 @@ def _patch_sheet_bytes(raw, name, kind, styles, heights, source_cols, header, ru
         rc=_cell_row_col(pos.group(1).decode('ascii'))
         if not rc:
             return tag
-        val=_style_for(name,rc[0],rc[1],styles,header)
+        if detail and rc[0] > header:
+            if rc[1] not in body_styles:
+                body_styles[rc[1]] = _style_for(name,rc[0],rc[1],styles,header)
+            val = body_styles[rc[1]]
+        else:
+            val=_style_for(name,rc[0],rc[1],styles,header)
         return _set_attr(tag,'s',val)
 
     def fix_row(m):
@@ -335,10 +364,10 @@ def apply_template_style(report_path, template_path, inspection_path=None):
                 continue
             st, heights, widths = source[kind]
             sheet_bytes=generated.read(member)
-            root=ET.fromstring(sheet_bytes)
-            header=_find_header(root,kind)
+            header=_find_header_bytes(sheet_bytes,kind)
             output_rule_width=0
             if kind in ("구축기업 구문규칙", "검사 구문규칙"):
+                root=ET.fromstring(sheet_bytes)
                 for cell in root.findall(".//" + X + "sheetData/" + X + "row/" + X + "c"):
                     pos=_cell_row_col(cell.get("r", ""))
                     if pos and pos[0] == 2:
@@ -351,7 +380,7 @@ def apply_template_style(report_path, template_path, inspection_path=None):
         try:
             with ZipFile(tmp, "w") as dst:
                 for entry in members:
-                    dst.writestr(entry, changed.get(entry.filename, generated.read(entry.filename)))
+                    dst.writestr(entry, changed[entry.filename] if entry.filename in changed else generated.read(entry.filename))
             # All relevant OOXML was written. Do not overwrite the output on failure.
             with ZipFile(tmp, "r") as check:
                 bad = check.testzip()

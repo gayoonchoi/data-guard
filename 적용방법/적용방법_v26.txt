@@ -1,0 +1,6 @@
+﻿DataGuard v26 — ⑥ 최종 보완결과서 폴더 열기
+
+적용: DataGuard 종료 후 dataguard_gradio_ui_v3.py, dataguard_gradio_ui_v3_1.py 두 파일을 기존 프로젝트 최상위 폴더에 덮어쓰고 재실행합니다. 기존 v25 적용 상태를 전제로 합니다.
+⑥ 최종 보완결과서 Excel 아래의 “📂 최종 보완결과서 폴더 열기 (현재 PC)” 버튼을 클릭합니다. Windows 바탕화면의 보완결과서 집합/보완_1차_결과서 폴더를 엽니다. 기존에 저장한 최종본도 재생성 없이 열 수 있습니다. 폴더가 없으면 안내하며 생성하지 않습니다. Windows 바탕화면 경로는 기존 desktop_folder() 함수를 사용합니다.
+변경 범위: UI 두 파일의 버튼, 이벤트, 폴더 열기 함수만 추가. 기존 검증 및 Excel 자동 보관 코드는 변경하지 않았습니다.
+테스트: python -m unittest test_open_final_folder_v26 -v (신규 5개). 전체 기존 테스트 포함 91개 통과. Windows 파일 탐색기는 모의 테스트로 확인. 실제 Windows 실행 미검증. Gradio 테스트 중 이벤트 루프 ResourceWarning 발생, 테스트 실패 없음.

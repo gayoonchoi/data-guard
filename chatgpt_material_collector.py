@@ -424,13 +424,17 @@ def validate_project_paths(inspection, draft, data_dir, fallback_dir=None):
 
 
 def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
-                      max_groups=None, max_file_mb=5.0, fallback_dir=None, mapping_mode="auto"):
+                      max_groups=None, max_file_mb=5.0, fallback_dir=None, mapping_mode="auto", progress=None):
     """TTA 오류행에 명시된 파일만 대표 유형별 2~3개 수집. 원본 변경 및 외부 전송 없음.
 
     원본 검사결과서의 전체 오류행에서 현재 존재하는 후보를 탐색한다.
     따라서 첫 40개 행의 파일이 삭제되었더라도 뒤쪽 후보를 검색한다.
     """
     from uuid import uuid4
+    def notify(done, message):
+        if progress is not None:
+            progress(done, message)
+    notify(0, "입력 파일 확인 및 라벨링 폴더 탐색 중")
     inspection, draft = Path(inspection), Path(draft)
     data_dir, output_root = Path(data_dir), Path(output_root)
     fallback_dir = Path(fallback_dir).expanduser() if fallback_dir else None
@@ -456,9 +460,10 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
         from chatgpt_csv_materials import collect_csv_materials
         return collect_csv_materials(inspection, draft, data_dir, output_root,
                                      per_group=per_group, max_groups=max_groups,
-                                     fallback_dir=fallback_dir)
+                                     fallback_dir=fallback_dir, progress=progress)
     index, scanned_count = scan_label_folder(data_dir)
     secondary_index, secondary_count = scan_label_folder(fallback_dir) if fallback_dir else ({}, 0)
+    notify(1, f"라벨링 파일 {scanned_count + secondary_count:,}개 탐색 완료 · 검사 오류 목록 분석 중")
     groups = collections.OrderedDict()
     stat = collections.Counter()
     missing_audit = []
@@ -476,6 +481,8 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
             if Path(filename).suffix.lower() not in SUPPORTED:
                 continue
             stat['inspection_error_rows'] += 1
+            if stat['inspection_error_rows'] % 5000 == 0:
+                notify(1, f"검사 오류 목록 {stat['inspection_error_rows']:,}행 분석 중")
             kind = cells.get(cols.get('kind'), '').strip()
             prop = cells.get(cols.get('property'), '').strip()
             rule = cells.get(cols.get('rule'), '').strip()
@@ -536,6 +543,7 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
             group['seen'].add(real)
             group['samples'].append((found, rec))
 
+    notify(2, f"검사 오류 {stat['inspection_error_rows']:,}행 분석 완료 · 전체 오류 파일 대조 중")
     project_match = re.search(r'\((\d{3})\)', inspection.name)
     project_name = project_match.group(1) if project_match else '사업미상'
     run_name = f"{project_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
@@ -574,6 +582,8 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
                     continue
                 found, status = find_match(filename, index)
                 reconciliation['all_errors'] += 1
+                if reconciliation['all_errors'] % 5000 == 0:
+                    notify(2, f"전체 오류 파일 대조 {reconciliation['all_errors']:,}/{stat['inspection_error_rows']:,}행")
                 if found is not None:
                     reconciliation['actual_files_found'] += 1
                 elif '미발견' in status:
@@ -586,6 +596,7 @@ def collect_materials(inspection, draft, data_dir, output_root, *, per_group=3,
                     '선택한_최종폴더_매칭상태':status,
                     '보완결과서_반영상태':'초안 원본 유지 · 별도 검증 필요'})
 
+    notify(3, f"전체 오류 {reconciliation['all_errors']:,}행 대조 완료 · 대표 파일 및 검증 자료 저장 중")
     copied, manifest, group_summary = {}, [], []
     for number, (key, group) in enumerate(groups.items(), start=1):
         group_id = f'TYPE-{number:03d}'
@@ -676,6 +687,7 @@ ChatGPT 등 외부 서비스에 업로드하기 전 회사/TTA의 허용 및 개
 외부 전송은 자동으로 수행되지 않습니다. 자료를 비식별화한 경우 샘플과 원본의 차이도 알려주세요.
 현재 파일의 오류가 검사 당시와 같다고 보장하지 않으며 파일 부재는 삭제 완료를 뜻하지 않습니다.
 ''',encoding='utf-8')
+    notify(4, '대표 파일 및 검증 자료 저장 완료 · 최종 요청 프롬프트 작성 중')
     return {'folder':output, 'inspection_errors':stat['inspection_error_rows'],
             'group_count':len(groups),'sample_files':len(copied),
             'scanned_files':scanned_count,'fallback_scanned':secondary_count,

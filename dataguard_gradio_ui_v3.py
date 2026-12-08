@@ -1,9 +1,4 @@
-"""DataGuard — 누적 구축용 Rule KB UI v0.5.3.
-
-화면은 ① 검사결과서 등록, ② 불일치 규칙 승인 두 탭만 제공한다.
-파일/시트 미리보기·시연용 오류 및 결과서 UI를 제거했다.
-규칙 등록은 기존 extract_rules.run(), 승인은 별도 오버레이에만 저장한다.
-"""
+"""DataGuard — 6단계 로컬 보완 워크플로. ② 규칙 일치 여부 확인 및 TTA 보고."""
 from __future__ import annotations
 
 import importlib.util
@@ -18,6 +13,9 @@ import sys
 
 import gradio as gr
 import pandas as pd
+import inspect
+from dataguard_absence_policy import ATTESTATION_LABEL, ATTESTATION_HELP, CHECK, ABSENCE
+from dataguard_rule_check import load_comparison, monday_message, display_value
 
 KB_ROOT = Path(os.environ.get('DATAGUARD_RULE_KB_DIR',
     str(Path(__file__).resolve().parent / 'DataGuard_RuleKB_v01'))).resolve()
@@ -28,7 +26,7 @@ WORKSPACES = [('새로 구축하는 사전 (누적)', 'new'), ('기존 사전 (�
 def data_root(workspace: str) -> Path:
     return KB_ROOT if workspace == 'existing' else USER_ROOT
 _LOCK = threading.RLock()
-VIEW_COLS = ['사업ID', '그룹', '항목 경로', '규칙 셀', '설정', '구축기업 규칙', '검사 규칙', '처리 상태']
+VIEW_COLS = ['사업ID', '그룹', '항목 경로', '규칙 셀', '설정', '구축기업 시트', '검사 시트', '구축기업 규칙', '검사 규칙', '처리 상태']
 
 
 def _load_backend(module_name: str):
@@ -45,11 +43,6 @@ def _txt(value):
     if value is None:
         return '(빈 셀)'
     return str(value)
-
-
-def _view_conflicts(workspace='new'):
-    approval = _load_backend('rule_approval')
-    return approval.list_conflicts(data_root(workspace))
 
 
 def _registration_warnings(catalog: dict, extractor) -> list[str]:
@@ -76,18 +69,20 @@ def _registration_warnings(catalog: dict, extractor) -> list[str]:
     return problems
 
 
-def _summary(rows, workspace):
+def _summary(rows, workspace, registration_ids=None):
     catalog = data_root(workspace) / 'catalog.json'
     audit = data_root(workspace) / 'audit.json'
     if not catalog.is_file() or not audit.is_file():
         return '**등록된 사업 0개** · 검사결과서 Excel을 등록해 주세요.'
     c = json.loads(catalog.read_text(encoding='utf-8'))
     a = json.loads(audit.read_text(encoding='utf-8'))
-    active = sum(r['status'].startswith('승인됨') for r in rows)
-    pending = len(rows) - active
-    info = (f"**사업 {len(c.get('projects', {}))}개 · 그룹 {a.get('groups', 0)}개 · "
-            f"규칙 항목 {a.get('rule_rows', 0)}개**  \n"
-            f"불일치 {len(rows)}건 (승인 {active} · 검토 대기 {pending})")
+    info = (f"**현재 사전 누적: 사업 {len(c.get('projects', {}))}개 · 그룹 {a.get('groups', 0)}개 · "
+            f"규칙 항목 {a.get('rule_rows', 0)}개**")
+    if registration_ids:
+        count = sum(r['project_id'] in registration_ids for r in rows)
+        info += f"  \n**이번 등록 사업 {', '.join(registration_ids)}: 불일치 {count}건** (셀 기준)"
+    else:
+        info += "  \n사전 조회 완료 · 사업별 불일치는 ②에서 확인해 주세요."
     issues = _registration_warnings(c, _load_backend('extract_rules'))
     if issues:
         info += ("  \n**⚠️ 이전에 잘못 연결된 사업이 있어요:** " + "; ".join(issues) +
@@ -98,26 +93,71 @@ def _summary(rows, workspace):
 def _table(rows):
     return pd.DataFrame([[
         r['project_id'], r['group_id'], r['path'] or '(연결되지 않음)',
-        r['cell'], r['setting'], _txt(r['company']),
-        _txt(r['inspection']), r['status']
+        r['cell'], r['setting'], r['company_sheet'], r['inspection_sheet'],
+        display_value(r['company']), display_value(r['inspection']), r['status']
     ] for r in rows], columns=VIEW_COLS)
 
 
-def _choices(rows):
-    return [f"{r['key']} | {r['path'] or r['setting']}" for r in rows]
+def _project_view(projects, rows, selected):
+    project = next((p for p in projects if p['project_id'] == selected), None)
+    if project is None:
+        return _table([]), '검사결과서를 먼저 등록해 주세요.', ''
+    selected_rows = [r for r in rows if r['project_id'] == selected]
+    status = (f"**{selected}번 · 불일치 {len(selected_rows)}건 (셀 기준)** — TTA 확인 필요. "
+              "아래 메시지를 복사해 전달해 주세요." if selected_rows else
+              f"**{selected}번 · 불일치 0건** — 등록된 두 규칙 시트의 셀 값이 일치합니다. 보고 메시지는 생성하지 않습니다.")
+    return _table(selected_rows), status, monday_message(project, selected_rows)
 
 
-def _key(label):
-    return (label or '').split(' | ', 1)[0]
+def project_detail(selected, workspace):
+    try:
+        with _LOCK:
+            projects, rows = load_comparison(data_root(workspace))
+            return _project_view(projects, rows, selected)
+    except Exception as exc:
+        return _table([]), f'규칙 비교 실패: {type(exc).__name__}: {exc}', ''
 
 
-def refresh(workspace='new', selected=None):
+def refresh(workspace='new', selected=None, registration_ids=None):
+    """Read disk every time. Tab 1 is scoped to the current registration only."""
     with _LOCK:
-        rows = _view_conflicts(workspace)
-        choices = _choices(rows)
-        picked = selected if selected in choices else (choices[0] if choices else None)
-        return (_summary(rows, workspace), _table(rows),
-                gr.update(choices=choices, value=picked))
+        try:
+            projects, rows = load_comparison(data_root(workspace))
+            choices = [(f"{p['project_id']} | {p['name']}", p['project_id']) for p in projects]
+            ids = [p['project_id'] for p in projects]
+            picked = selected if selected in ids else (ids[0] if ids else None)
+            scope = set(registration_ids or [])
+            current_rows = [r for r in rows if r['project_id'] in scope]
+            return (_summary(rows, workspace, registration_ids),
+                    gr.update(value=_table(current_rows), visible=bool(current_rows)),
+                    gr.update(choices=choices, value=picked),
+                    *_project_view(projects, rows, picked))
+        except Exception as exc:
+            return (f'규칙 비교 실패: {type(exc).__name__}: {exc}',
+                    gr.update(value=_table([]), visible=False),
+                    gr.update(choices=[], value=None), _table([]),
+                    '비교 결과를 확인할 수 없습니다. 사전 또는 검사결과서를 확인해 주세요.', '')
+
+
+def clear_registration_result():
+    return '', '', gr.update(value=_table([]), visible=False)
+
+
+def upload_changed(files, workspace):
+    try:
+        override, identified = on_uploaded_files(files, workspace)
+    except Exception as exc:
+        override, identified = gr.update(value='', visible=False), f'파일 확인 실패: {type(exc).__name__}: {exc}'
+    return override, identified, *clear_registration_result()
+
+
+def reload_workspace(workspace, files=None, selected=None):
+    """Refresh dictionary and all related outputs in a single callback."""
+    try:
+        override, identified = on_uploaded_files(files, workspace)
+    except Exception as exc:
+        override, identified = gr.update(value='', visible=False), f'파일 확인 실패: {type(exc).__name__}: {exc}'
+    return (*refresh(workspace, selected), '', override, identified)
 
 
 def on_uploaded_files(files, workspace='new'):
@@ -152,12 +192,12 @@ def on_uploaded_files(files, workspace='new'):
 def register_workbooks(files, workspace='new', project_id_override=''):
     paths = [Path(x) for x in (files if isinstance(files, list) else ([files] if files else []))]
     if not paths:
-        return (*refresh(workspace), '검사결과서 Excel을 선택해 주세요.', gr.update(), gr.update())
+        return (*refresh(workspace), '검사결과서 Excel을 선택해 주세요.', gr.update(), gr.update(), gr.update())
     invalid = [p.name for p in paths if not p.is_file() or p.suffix.lower() != '.xlsx'
                or '검사결과서' not in p.name]
     if invalid:
         return (*refresh(workspace), '검사결과서(.xlsx)만 등록할 수 있습니다: ' + ', '.join(invalid),
-                gr.update(), gr.update())
+                gr.update(), gr.update(), gr.update())
     try:
         with _LOCK:
             root = data_root(workspace)
@@ -212,7 +252,7 @@ def register_workbooks(files, workspace='new', project_id_override=''):
                 audit = json.loads((root / 'audit.json').read_text(encoding='utf-8'))
             added = [pid for _, pid in pending if pid not in old_projects]
             updated = [pid for _, pid in pending if pid in old_projects]
-            state = refresh(workspace)
+            state = refresh(workspace, ids[0], ids)
             group_infos = []
             saved = json.loads((root / 'catalog.json').read_text(encoding='utf8'))['projects']
             for _, pid in resolved:
@@ -228,55 +268,13 @@ def register_workbooks(files, workspace='new', project_id_override=''):
         if unchanged:
             parts.append('동일 파일 건너뜀 ' + ', '.join(unchanged))
         return (*state, '✅ ' + ' · '.join(parts) + '  \n' + '  \n'.join(group_infos),
-                gr.update(value=None), gr.update(value='', visible=False))
+                gr.update(value=None), gr.update(value='', visible=False), '')
     except Exception as exc:
         return (*refresh(workspace), f'등록 실패: {type(exc).__name__}: {exc}',
-                gr.update(), gr.update())
+                gr.update(), gr.update(), gr.update())
 
 
-def conflict_detail(choice, workspace):
-    key = _key(choice)
-    row = next((r for r in _view_conflicts(workspace) if r['key'] == key), None)
-    if row is None:
-        return '', '', '', '확인할 규칙을 선택해 주세요.'
-    info = (f"**{row['project_id']}번 / 그룹 {row['group_id']} / {row['path'] or '항목 미연결'}**  \n"
-            f"설정: `{row['setting']}` · 원본 셀: `{row['cell']}` · **{row['status']}**")
-    if not row['approvable']:
-        info += ('  \n이 항목은 현재 승인 후 자동 검사 활성화를 지원하지 않아 '\
-                 '**수동 확인 대상**이야.')
-    else:
-        info += '  \n승인 전 두 원본 규칙을 확인하고, 적용할 출처와 근거를 기록해.'
-    if row['setting'] == 'pattern' and row['inspection'] == r'^\d{5}.jpg$':
-        info += ('  \n⚠️ 검사 규칙 `^\\d{5}.jpg$`에서 확장자 앞의 `.`는 임의의 한 문자와도 일치해. '
-                 '정확한 점을 의미하려면 원본 규칙에서 `\\.jpg`로 정정해야 해.')
-    return _txt(row['company']), _txt(row['inspection']), row['status'], info
-
-
-def change_decision(choice, source, reviewer, reason, acknowledged, action, workspace):
-    key = _key(choice)
-    if not key:
-        return (*refresh(workspace, choice), '먼저 규칙을 선택해 주세요.')
-    if not acknowledged:
-        return (*refresh(workspace, choice), '원본 두 값을 확인했는지 체크해 주세요.')
-    try:
-        with _LOCK:
-            backend = _load_backend('rule_approval')
-            if action == 'approve':
-                rec = backend.approve_conflict(data_root(workspace), key, source, reviewer, reason)
-                message = (f"승인 기록 완료 · {key} · "
-                           f"{'검사 규칙' if source == 'inspection' else '구축기업 규칙'} 선택. "
-                           '이 값은 읽기 전용 검증기에서만 적용되고 원본 JSON은 그대로 유지돼.')
-            else:
-                backend.revoke_conflict(data_root(workspace), key, reviewer, reason)
-                message = f'승인 철회 완료 · {key} · 해당 검사는 다시 보류돼.'
-            state = refresh(workspace, choice)
-        return (*state, message)
-    except Exception as exc:
-        return (*refresh(workspace, choice), f'처리 실패: {type(exc).__name__}: {exc}')
-
-
-
-def create_report(inspection_file, round_number):
+def create_report(inspection_file, round_number, progress=None):
     """③ Create the inspection-only draft. Never read or apply ④ evidence here."""
     if not inspection_file:
         return '검사결과서 Excel을 선택해 주세요.', None
@@ -286,7 +284,10 @@ def create_report(inspection_file, round_number):
         spec = importlib.util.spec_from_file_location('dataguard_report_generator', module_path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        result = module.generate_report(inspection_file, round_no=int(round_number or 1))
+        if progress is not None and "progress" not in inspect.signature(module.generate_report).parameters:
+            raise RuntimeError("진척률 패치의 5. ExcelReport/report_generator.py도 함께 교체해 주세요.")
+        kwargs = {"progress": progress} if progress is not None else {}
+        result = module.generate_report(inspection_file, round_no=int(round_number or 1), **kwargs)
         status = (f"**초안 생성 완료 — {result['project_id']}번**  \n"
                   f"규칙 {result['groups']}개 그룹 · 오류 목록 {result['issues']:,}건 · "
                   "보완 완료 0건  \n"
@@ -294,9 +295,98 @@ def create_report(inspection_file, round_number):
         status = (f"**③ 생성기: {result.get('generator_version', '확인 불가')}**  \n" + status)
         if result.get('warnings'):
             status += '\n**검사결과서 집계 불일치(검토 필요):** ' + ' / '.join(result['warnings'][:8])
-        return status, result['path']
+        output = Path(result['path'])
+        if not output.is_file() or output.suffix.lower() != '.xlsx':
+            raise ValueError('생성된 초안 Excel 파일을 찾지 못했습니다.')
+        if progress:
+            progress(4, '초안 Excel 생성 완료 · 바탕화면 자동 보관 중')
+        try:
+            from chatgpt_script_bridge import archive_completed_report
+            archived = archive_completed_report(output, draft=True)
+        except Exception as exc:
+            # Keep the generated draft available to stage 4 even if archiving fails.
+            return (f'**③ 바탕화면 자동 보관 실패** · {type(exc).__name__}: {exc}\n\n'
+                    f'{status}\n\n기존 초안 저장 경로: `{output}`\n\n'
+                    '아래 Excel을 다운로드하여 보완결과서 초안 폴더에 직접 저장할 수 있습니다.'), result['path']
+        return status + f'\n\n**바탕화면 자동 보관 완료:** `{archived}`', result['path']
     except Exception as exc:
         return f'초안 생성 실패: {type(exc).__name__}: {exc}', None
+
+
+
+def _stage3_progress_html(done, message, elapsed, failed=False):
+    """Explicit stage-based progress; never infer processing time from elapsed time."""
+    import html
+    done = max(0, min(5, int(done)))
+    percent = done * 20
+    color = '#b91c1c' if failed else ('#15803d' if done == 5 else '#1d4ed8')
+    seconds = max(0, int(elapsed))
+    time_text = f'{seconds // 60:02d}:{seconds % 60:02d}'
+    state = '실패' if failed else ('완료' if done == 5 else '처리 중')
+    return f"""<div style="border:1px solid #94a3b8;border-radius:9px;padding:16px;background:#fff;color:#0f172a;">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:16px;font-weight:700;">
+        <span>{state} · 완료 단계 {done}/5 ({percent}%)</span><span>경과시간 {time_text}</span>
+      </div>
+      <div role="progressbar" aria-label="완료 작업 단계" aria-valuenow="{percent}" aria-valuemin="0" aria-valuemax="100" style="height:28px;margin:12px 0;background:#e2e8f0;border:1px solid #64748b;border-radius:6px;overflow:hidden;">
+        <div style="width:{percent}%;height:100%;background:{color};"></div>
+      </div>
+      <div style="font-weight:600;">{html.escape(str(message))}</div>
+      <div style="font-size:12px;margin-top:6px;color:#475569;">완료 작업 단계 기준이며 실제 오류 행 처리율이나 남은 시간 예측은 아닙니다.</div>
+    </div>"""
+
+
+def stream_report(inspection_file, round_number):
+    """Stream independent progress HTML while the existing report builder runs."""
+    import queue
+    import time
+    if not inspection_file:
+        yield '', '검사결과서 Excel을 선택해 주세요.', None
+        return
+    events = queue.Queue()
+    started = time.monotonic()
+    done, message = 0, '검사결과서 열기 및 기본 정보 확인 중'
+    stage_started = started
+    timings = []
+
+    def publish(stage, text):
+        events.put(('progress', (stage, text)))
+
+    def worker():
+        try:
+            result = create_report(inspection_file, round_number, progress=publish)
+        except Exception as exc:
+            result = (f'초안 생성 실패: {type(exc).__name__}: {exc}', None)
+        events.put(('result', result))
+
+    yield _stage3_progress_html(done, message, 0), '', None
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        try:
+            kind, data = events.get(timeout=1.0)
+        except queue.Empty:
+            yield _stage3_progress_html(done, message, time.monotonic() - started), gr.skip(), gr.skip()
+            continue
+        if kind == 'result':
+            status, path = data
+            timings.append((message, time.monotonic() - stage_started))
+            status += '\n\n**③ 단계별 소요시간 (초)**\n' + '\n'.join(
+                f'- {label}: {seconds:.1f}초' for label, seconds in timings)
+            archive_failed = str(status).startswith('**③ 바탕화면 자동 보관 실패**')
+            success = bool(path) and not archive_failed
+            yield (_stage3_progress_html(5 if success else done,
+                    '초안 생성 및 바탕화면 자동 보관 완료' if success else
+                    ('초안 생성 완료 · 자동 보관 실패 · 다운로드 가능' if archive_failed else
+                     '생성 실패 · 아래 오류 내용을 확인하세요.'),
+                    time.monotonic() - started, failed=not success), status, path)
+            return
+        stage, next_message = data
+        if next_message != message:
+            now = time.monotonic()
+            timings.append((message, now - stage_started))
+            stage_started = now
+            message = next_message
+        done = max(done, min(4, int(stage)))
+        yield _stage3_progress_html(done, message, time.monotonic() - started), gr.skip(), gr.skip()
 
 
 def prepare_correction_plan(inspection, source_mode, folder_path, zip_file):
@@ -485,7 +575,37 @@ def inspect_before_after(inspection_file, source_mode, folder_path, zip_file,
     except Exception as exc:
         return f'보완 전후 검토 실패: {type(exc).__name__}: {exc}', empty, None, None
 
-def dg_prepare_from_report(report,folder,exclude_missing=False):
+def dg_exclusion_policy_update(report):
+    """선택한 사업의 최종 폴더 확인 상태를 초기화한다."""
+    if not report:
+        return gr.update(value=False, interactive=False)
+
+    try:
+        from csv_row_mapping import resolve_mode
+
+        is_csv = resolve_mode(report) == 'csv_row'
+
+        return gr.update(
+            value=False,
+            interactive=True
+        )
+
+    except Exception:
+        return gr.update(
+            value=False,
+            interactive=False
+        )
+
+
+def dg_report_changed(report):
+    """보고서 변경 시 기존 계획과 파일 제외 정책 초기화."""
+    return (
+        *dg_clear_generated_plan(),
+        dg_exclusion_policy_update(report)
+    )
+
+
+def dg_prepare_from_report(report,folder,exclude_missing=False,progress=None):
     if not report or not folder:
         return '④ 보완결과서 Excel과 실제 라벨링 데이터 폴더를 지정하세요.',None,pd.DataFrame()
     try:
@@ -498,12 +618,11 @@ def dg_prepare_from_report(report,folder,exclude_missing=False):
         from datetime import datetime
         from uuid import uuid4
         root=Path(__file__).resolve().parent/'local_runs'/'report_edit_plans'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:6])
-        if is_csv and exclude_missing: raise ValueError('CSV 행 식별자 사업은 파일 제외 정책을 지원하지 않습니다.')
-        r=make_plan(report,folder,root) if is_csv else make_plan(report,folder,root,exclude_missing=exclude_missing)
+        r=make_plan(report,folder,root,exclude_missing=exclude_missing,progress=progress)
         c=r['counts']
         return (f'**수정계획 생성 완료** · 보고서 오류행 {c["전체 오류행"]:,}건 · '
                 f'수정 후보 오류행 {c["수정 후보"]:,}건 · 확인 필요 {c["확인 필요"]:,}건.  '
-                + (f'실제 CSV 수정 작업 {c["수정 작업"]:,}개. 컬럼 변경은 전체 행에 적용됩니다. ' if is_csv else '')
+                + (f'기존 보완 확인 {c.get("기존 보완 확인",0):,}건 · 기존 파일 부재 확인 {c.get("기존 파일 부재 확인",0):,}건 · ' + (f'실제 CSV 수정 작업 {c["수정 작업"]:,}개. 컬럼 변경은 전체 행에 적용됩니다. ' if is_csv else ''))
                 + '**아직 실제 데이터는 수정되지 않았습니다.** ' + ('수정계획과 영향 범위를 검토하세요. 전체 일괄 승인 또는 개별 승인을 선택할 수 있습니다.' if is_csv else 'JSON 수정계획은 기존 승인 방식으로 검토하세요.')),r['path'],pd.DataFrame(r['rows'][:40])
     except Exception as e:
         return f'⑤ 대조 실패: {type(e).__name__}: {e}',None,pd.DataFrame()
@@ -511,7 +630,7 @@ def dg_prepare_from_report(report,folder,exclude_missing=False):
 
 
 
-def dg_prepare_approval(report, folder, exclude_missing=False):
+def dg_prepare_approval(report, folder, exclude_missing=False, progress=None):
     """생성한 수정계획을 세션 상태에 자동 연결한다."""
 
     from dataguard_full_dataset import sha256, read_csv
@@ -520,7 +639,7 @@ def dg_prepare_approval(report, folder, exclude_missing=False):
 
         report_hash = sha256(report) if report else None
 
-        msg, plan, preview = dg_prepare_from_report(report, folder, exclude_missing)
+        msg, plan, preview = dg_prepare_from_report(report, folder, exclude_missing, progress=progress)
 
         if not plan:
             return msg, None, preview, None, None, False, None, ""
@@ -563,8 +682,8 @@ def dg_prepare_approval(report, folder, exclude_missing=False):
 
             preview = pd.DataFrame(rows[:200])
 
-        if not resolve_mode(report) == 'csv_row':
-            msg += f"\n\n**파일 제외 승인 후보: {sum(r.get('처리 유형')=='EXCLUDE_FILE' for r in candidates)}건** (이미 제외된 파일만 확인)"
+        verification_only = sum(r.get('현재 상태') in (CHECK, ABSENCE) for r in rows)
+        msg += f"\n\n**재검증 전용 계획 항목: {verification_only:,}개** (추가 수정·삭제 없음)"
         msg += (
             f"\n\n**일괄 승인 대상: {len(candidates):,}건**  \n"
             "전체 일괄 승인 시 수정계획 CSV 재업로드는 필요하지 않습니다. "
@@ -582,6 +701,47 @@ def dg_prepare_approval(report, folder, exclude_missing=False):
         )
 
 
+def stream_plan_preparation(report, folder, exclude_missing=False):
+    """⑤ 계획 생성만 스트리밍: 원본 수정 및 승인 정책은 변경하지 않음."""
+    import queue
+    import time
+    events = queue.Queue()
+    started = time.monotonic()
+    done, message = 0, '입력 파일 및 원본 폴더 확인 중'
+
+    def publish(stage, text):
+        events.put(('progress', (stage, text)))
+
+    def worker():
+        try:
+            result = dg_prepare_approval(report, folder, exclude_missing, progress=publish)
+        except Exception as exc:
+            result = (f'⑤ 수정계획 생성 실패: {type(exc).__name__}: {exc}', None,
+                      pd.DataFrame(), None, None, False, None, '')
+        events.put(('result', result))
+
+    # 이전 계획과 승인을 즉시 초기화하고 새 진행창을 표시한다.
+    yield (_stage3_progress_html(done, message, 0), '', None, pd.DataFrame(),
+           None, None, False, None, '')
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        try:
+            kind, data = events.get(timeout=1.0)
+        except queue.Empty:
+            yield _stage3_progress_html(done, message, time.monotonic()-started), *(gr.skip() for _ in range(8))
+            continue
+        if kind == 'result':
+            success = bool(data[1]) and bool(data[3])
+            yield (_stage3_progress_html(5 if success else done,
+                   '수정계획 생성 완료 · 실제 데이터는 아직 수정하지 않았습니다.' if success else
+                   '수정계획 생성 실패 · 아래 안내를 확인하세요.',
+                   time.monotonic()-started, failed=not success), *data)
+            return
+        stage, message = data
+        done = max(done, min(4, int(stage)))
+        yield _stage3_progress_html(done, message, time.monotonic()-started), *(gr.skip() for _ in range(8))
+
+
 def dg_apply_with_approval(
     plan_state,
     reviewed_plan,
@@ -590,6 +750,7 @@ def dg_apply_with_approval(
     destination,
     approved,
     report,
+    progress=None,
 ):
 
     """일괄 승인 또는 개별 승인 후 기존 수정 엔진을 호출."""
@@ -635,12 +796,16 @@ def dg_apply_with_approval(
                 expected_sha256=plan_state["plan_sha256"],
             )
 
+            if progress:
+                progress(1, f'승인 계획 확인 완료 · 승인 작업 {prepared["audit"]["approved_operations"]:,}건 · 원본 확인 중')
+
             result = dg_apply_report_plan(
                 prepared["path"],
                 folder,
                 destination,
                 approved,
                 report,
+                progress=progress,
             )
 
         msg, csv_path, state, output_folder, preview = result
@@ -672,6 +837,48 @@ def dg_apply_with_approval(
         )
 
 
+def stream_apply_with_approval(plan_state, reviewed_plan, approval_mode, folder, destination, approved, report):
+    """Stream the existing apply workflow, without changing approval or write policies."""
+    import queue
+    import time
+    events = queue.Queue()
+    started = time.monotonic()
+    done, message = 0, '실제 수정 승인 및 입력 파일 확인 중'
+
+    def publish(stage, text):
+        events.put(('progress', (stage, text)))
+
+    def worker():
+        try:
+            result = dg_apply_with_approval(plan_state, reviewed_plan, approval_mode,
+                                            folder, destination, approved, report, progress=publish)
+        except Exception as exc:
+            result = (f'⑤ 수정 중단: {type(exc).__name__}: {exc}', '', None, '',
+                      pd.DataFrame(columns=['생성된 수정본 파일']), False)
+        events.put(('result', result))
+
+    # Clear old result/evidence immediately, retain approval until this run finishes.
+    yield (_stage3_progress_html(done, message, 0), '', '', None, '',
+           pd.DataFrame(columns=['생성된 수정본 파일']), gr.skip())
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        try:
+            kind, data = events.get(timeout=1.0)
+        except queue.Empty:
+            yield _stage3_progress_html(done, message, time.monotonic()-started), *(gr.skip() for _ in range(6))
+            continue
+        if kind == 'result':
+            success = bool(data[1]) and bool(data[2]) and bool(data[3])
+            yield (_stage3_progress_html(5 if success else done,
+                   '전체 보완 데이터셋 생성 및 검증 기록 저장 완료 · 보류 항목은 결과에서 확인하세요.' if success else
+                   '작업 중단 · 아래 안내를 확인하세요.',
+                   time.monotonic()-started, failed=not success), *data)
+            return
+        stage, message = data
+        done = max(done, min(4, int(stage)))
+        yield _stage3_progress_html(done, message, time.monotonic()-started), *(gr.skip() for _ in range(6))
+
+
 def dg_clear_generated_plan():
 
     """보고서/원본 폴더 변경 시 이전 승인 상태 초기화."""
@@ -685,10 +892,11 @@ def dg_clear_generated_plan():
         None,
         "",
         "입력 변경 감지: 수정계획을 다시 생성하세요.",
+        "",
     )
 
 
-def dg_apply_report_plan(plan,folder,destination,approved,report):
+def dg_apply_report_plan(plan,folder,destination,approved,report,progress=None):
     """Return a readable result folder and created file list, not a Gradio file transfer.
 
     The CSV log is retained as an ordinary path/state for step ⑥; returning a
@@ -701,10 +909,14 @@ def dg_apply_report_plan(plan,folder,destination,approved,report):
         from csv_row_mapping import resolve_mode
         is_csv = bool(report and resolve_mode(report) == 'csv_row')
         if is_csv:
-            from dataguard_csv_report_editor import apply_plan
+            from dataguard_csv_report_editor import apply_complete_dataset as apply_plan
         else:
-            from dataguard_report_data_editor import apply_plan
-        r = apply_plan(plan, folder, destination, approved, report_file=report)
+            from dataguard_report_data_editor import apply_complete_dataset as apply_plan
+        r = apply_plan(plan, folder, destination, approved, report_file=report, progress=progress)
+        from dataguard_full_dataset import verify_bundle
+        bundle_dir, bundle = verify_bundle(report, r['csv'])
+        if Path(r['manifest']).resolve() != bundle_dir / '전체데이터셋_검증요약.json':
+            raise ValueError('⑤ 검증요약과 검증로그가 서로 다른 실행 폴더에 있습니다.')
         c = r['counts']
         created = r.get('created_files', [])
         count = len(created)
@@ -730,11 +942,42 @@ def dg_apply_report_plan(plan,folder,destination,approved,report):
                 '승인 상태와 수정 보류 항목을 확인하세요.'
             )
 
+        msg += f'\n\n**⑥ 연결용 검증기록 확인 완료:** `{bundle_dir}`'
         preview = pd.DataFrame({'생성된 수정본 파일': created[:200]})
         return msg, str(r['csv']), str(r['csv']), folder_path, preview
     except Exception as e:
         return (f'⑤ 수정 중단: {type(e).__name__}: {e}', '', None, '',
                 pd.DataFrame(columns=['생성된 수정본 파일']))
+
+
+def dg_open_draft_folder():
+    """Open only the configured stage-3 archive directory on the local PC."""
+    try:
+        from chatgpt_script_bridge import desktop_folder
+        path = desktop_folder() / '보완결과서 집합' / '보완결과서 초안'
+        if not path.is_dir():
+            return '초안 보관 폴더가 아직 없습니다. 먼저 보완결과서 초안을 생성해 주세요.'
+        if sys.platform != 'win32':
+            return f'Windows 파일 탐색기에서 다음 경로를 직접 여세요: `{path}`'
+        os.startfile(str(path))
+        return f'파일 탐색기에서 보완결과서 초안 폴더를 열었습니다: `{path}`'
+    except OSError as exc:
+        return f'초안 폴더 열기 실패: {exc}. 자동 보관 경로를 확인해 주세요.'
+
+
+def dg_open_final_report_folder():
+    """Open only the configured stage-6 archive directory on the local PC."""
+    try:
+        from chatgpt_script_bridge import desktop_folder
+        path = desktop_folder() / '보완결과서 집합' / '보완_1차_결과서'
+        if not path.is_dir():
+            return '최종 보완결과서 보관 폴더가 아직 없습니다. 먼저 최종 Excel 반영을 실행해 주세요.'
+        if sys.platform != 'win32':
+            return f'Windows 파일 탐색기에서 다음 경로를 직접 여세요: `{path}`'
+        os.startfile(str(path))
+        return f'파일 탐색기에서 최종 보완결과서 폴더를 열었습니다: `{path}`'
+    except (OSError, ValueError, RuntimeError) as exc:
+        return f'최종 보완결과서 폴더 열기 실패: {exc}. 자동 보관 경로를 확인해 주세요.'
 
 
 def dg_open_corrected_folder(folder_path):
@@ -751,7 +994,21 @@ def dg_open_corrected_folder(folder_path):
         return f'폴더 열기 실패: {e}. 경로를 복사하여 직접 열어 주세요.'
 
 
-def dg_finalize_from_report(report,verified,destination):
+def dg_import_final_evidence(completed, chosen, verification):
+    report = chosen or completed
+    if not report or not verification:
+        return gr.update(value=report), gr.update(value=None), '④ 보완결과서 또는 ⑤ 검증결과가 없습니다.'
+    # Import is a path/existence check only; full hashes are verified in ⑥.
+    from dataguard_full_dataset import MANIFEST_NAME, INVENTORY_NAME
+    folder = Path(verification).resolve().parent
+    required = [Path(verification), folder / MANIFEST_NAME, folder / INVENTORY_NAME]
+    missing = [p.name for p in required if not p.is_file()]
+    if missing:
+        return gr.update(value=report), gr.update(value=None), f'⑤ 검증기록 누락: {", ".join(missing)} · `{folder}`. 같은 실행의 기록을 확인하거나 ⑤를 다시 실행하세요.'
+    return gr.update(value=report), gr.update(value=verification), '④ 보완결과서와 ⑤ 검증결과를 불러왔습니다. 최종 반영 시 해시와 실제 데이터를 다시 검증합니다.'
+
+
+def dg_finalize_from_report(report,verified,destination,progress=None):
     if not report or not verified:return '④ 보완결과서와 ⑤ 재검증 CSV를 지정하세요.',None
     try:
         from csv_row_mapping import resolve_mode
@@ -763,8 +1020,9 @@ def dg_finalize_from_report(report,verified,destination):
             from dataguard_report_data_editor import finalize_excel
             project = _project_id(report, _read_csv(verified))
         from dataguard_full_dataset import verify_run
-        run_dir = verify_run(report, verified)
-        r=finalize_excel(report, verified, run_dir)
+        run_dir = verify_run(report, verified, progress=progress)
+        if progress: progress(2, '⑤ 전체 데이터셋 무결성 확인 완료 · 실제 수정본 및 보완결과서 대조 중')
+        r=finalize_excel(report, verified, run_dir, progress=progress)
         import shutil
         import tempfile
         from uuid import uuid4
@@ -776,11 +1034,62 @@ def dg_finalize_from_report(report,verified,destination):
         )
         export_root.mkdir(parents=True,exist_ok=False)
         served = export_root / Path(r['path']).name
+        if progress: progress(4, '최종 Excel 저장 완료 · 다운로드 파일 준비 및 바탕화면 자동 보관 중')
         shutil.copy2(r['path'],served)
-        return (f'**⑥ 최종 Excel 생성 완료** · 재검증 완료 {r["completed"]:,}건만 반영했습니다. '
-                '기존 보고서와 구문 규칙은 보존했습니다.'),str(served)
+        msg = (f'**⑥ 최종 Excel 생성 완료** · 재검증 완료 {r["completed"]:,}건만 반영했습니다. '
+               '기존 보고서와 구문 규칙은 보존했습니다.')
+        try:
+            from chatgpt_script_bridge import archive_completed_report
+            archived = archive_completed_report(served, final=True)
+        except Exception as exc:
+            # Excel generation succeeded; keep the downloadable file even if the Desktop is unavailable.
+            return (f'**⑥ 바탕화면 자동 보관 실패** · {type(exc).__name__}: {exc}\n\n'
+                    f'{msg}\n\n기존 최종 결과서 저장 경로: `{r["path"]}`\n\n'
+                    '아래 Excel을 다운로드하여 보완_1차_결과서 폴더에 직접 저장할 수 있습니다.'), str(served)
+        return msg + f'\n\n**바탕화면 자동 보관 완료:** `{archived}`', str(served)
     except Exception as e:
         return f'⑥ 최종 Excel 생성 실패: {type(e).__name__}: {e}',None
+
+
+def stream_finalize_from_report(report, verified, destination):
+    """Show confirmed workflow milestones and elapsed time without estimating duration."""
+    import queue
+    import time
+    events = queue.Queue()
+    started = time.monotonic()
+    done, message = 0, '④ 보완결과서 및 ⑤ 재검증 로그 확인 중'
+
+    def publish(stage, text):
+        events.put(('progress', (stage, text)))
+
+    def worker():
+        try:
+            result = dg_finalize_from_report(report, verified, destination, progress=publish)
+        except Exception as exc:
+            result = (f'⑥ 최종 Excel 생성 실패: {type(exc).__name__}: {exc}', None)
+        events.put(('result', result))
+
+    # Clear previous downloadable result as soon as a new run starts.
+    yield _stage3_progress_html(done, message, 0), '', None
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        try:
+            kind, data = events.get(timeout=1.0)
+        except queue.Empty:
+            yield _stage3_progress_html(done, message, time.monotonic()-started), gr.skip(), gr.skip()
+            continue
+        if kind == 'result':
+            archive_failed = str(data[0]).startswith('**⑥ 바탕화면 자동 보관 실패**')
+            success = bool(data[1]) and not archive_failed
+            yield (_stage3_progress_html(5 if success else done,
+                   '최종 Excel 생성 및 바탕화면 자동 보관 완료' if success else
+                   ('Excel 생성 완료 · 자동 보관 실패 · 다운로드 가능' if archive_failed else
+                    '작업 중단 · 아래 안내를 확인하세요.'),
+                   time.monotonic()-started, failed=not success), *data)
+            return
+        stage, message = data
+        done = max(done, min(4, int(stage)))
+        yield _stage3_progress_html(done, message, time.monotonic()-started), gr.skip(), gr.skip()
 
 
 CSS = """
@@ -809,13 +1118,15 @@ footer {display: none !important;}
     padding: 9px 10px !important;
     font-size: 13px !important;
 }
+
 """
 
 
 def build_app():
-    with gr.Blocks(title='DataGuard Agent | 규칙 사전') as demo:
-        gr.Markdown('# DataGuard Agent', elem_id='title')
-        gr.Markdown('검사결과서 등록 · 규칙 승인 · 보완결과서 생성 · ChatGPT 맞춤 스크립트 · 실제 데이터 연결 및 수정 · 보완 전후 Excel 최종 반영')
+    with gr.Blocks(title='DataGuard | 규칙 사전') as demo:
+        gr.Markdown('# DataGuard', elem_id='title')
+        gr.Markdown('**TTA AI 학습데이터 구문 정확성 검증 및 보완 자동화 시스템**')
+        gr.Markdown('검사결과서 등록 · 규칙 일치 여부 확인 · 보완결과서 생성 · ChatGPT 맞춤 스크립트 · 실제 데이터 연결 및 수정 · 보완 전후 Excel 최종 반영')
         workspace = gr.Radio(choices=WORKSPACES, value='new',
                              label='작업할 지식 사전')
         with gr.Tabs(elem_id="workflow-tabs"):
@@ -831,43 +1142,42 @@ def build_app():
                     refresh_button = gr.Button('현재 사전 새로고침')
                 register_msg = gr.Markdown('')
                 summary = gr.Markdown('현재 사전 상태를 불러오는 중')
-                conflicts = gr.Dataframe(label='구축기업 ↔ 검사 규칙 불일치',
+                conflicts = gr.Dataframe(label='이번 등록 사업의 구축기업 ↔ 검사 규칙 불일치',
+                    value=pd.DataFrame(columns=VIEW_COLS), interactive=False, wrap=True, visible=False)
+
+            with gr.Tab('② 규칙 일치 여부 확인'):
+                gr.Markdown('구축기업 구문규칙과 검사 구문규칙의 셀 값을 비교합니다. '
+                            '불일치가 있으면 TTA 확인을 요청하며, 규칙을 임의 승인·변경하지 않습니다. '
+                            '③ 보완결과서 초안 생성은 이 단계의 승인 없이 진행할 수 있습니다.')
+                selector = gr.Dropdown(label='확인할 사업', choices=[], interactive=True)
+                rule_status = gr.Markdown('검사결과서를 먼저 등록해 주세요.')
+                project_conflicts = gr.Dataframe(label='선택 사업의 구문규칙 불일치 상세',
                     value=pd.DataFrame(columns=VIEW_COLS), interactive=False, wrap=True)
+                copy_options = {}
+                textbox_params = inspect.signature(gr.Textbox).parameters
+                if 'buttons' in textbox_params:
+                    copy_options['buttons'] = ['copy']
+                elif 'show_copy_button' in textbox_params:
+                    copy_options['show_copy_button'] = True
+                monday_text = gr.Textbox(label='Monday.com TTA 확인 요청 메시지',
+                    lines=12, max_lines=30, interactive=False, **copy_options)
+                gr.Markdown('메시지를 복사하여 Monday.com에 직접 게시하세요. '
+                            '담당자 이름은 일반 텍스트로 생성되므로 실제 알림 대상은 게시 화면에서 확인해 주세요. '
+                            '외부 API 호출이나 자동 전송은 수행하지 않습니다.')
 
-            with gr.Tab('② 규칙 승인'):
-                gr.Markdown('불일치 규칙만 검토해. **검사 규칙과 구축기업 규칙 중 하나를 선택**하면 '
-                            '원본과 별도의 승인 이력으로 저장돼.  '
-                            '현재 자동 활성화 지원 범위는 **정규식(pattern) 충돌**이야.')
-                selector = gr.Dropdown(label='불일치 규칙 선택', choices=[], interactive=True)
-                info = gr.Markdown('불일치 규칙을 선택해 주세요.')
-                with gr.Row():
-                    company = gr.Textbox(label='구축기업 구문규칙', interactive=False, lines=2)
-                    inspection = gr.Textbox(label='검사 구문규칙', interactive=False, lines=2)
-                status = gr.Textbox(label='현재 승인 상태', interactive=False)
-                source = gr.Radio(choices=[('검사 구문규칙', 'inspection'),
-                                           ('구축기업 구문규칙', 'company')],
-                                  value='inspection', label='승인할 출처')
-                reviewer = gr.Textbox(label='검토자', placeholder='승인 이력에 기록할 이름')
-                reason = gr.Textbox(label='결정 근거 / 철회 사유', lines=2,
-                                    placeholder='예: 원본 데이터 파일명은 숫자 5자리 + .jpg 형식임을 확인')
-                ack = gr.Checkbox(label='원본 검사결과서의 두 규칙을 직접 확인했습니다.')
-                with gr.Row():
-                    approve_button = gr.Button('선택한 규칙 승인', variant='primary')
-                    revoke_button = gr.Button('기존 승인 철회')
-                outcome = gr.Markdown('')
-                gr.Markdown('**주의:** 승인 화면은 로컬 PoC이며 사용자 인증·권한 관리 기능은 없어. '
-                            '승인 이력은 `rule_approvals.json`, `rule_approval_history.jsonl`에 기록돼. '
-                            '새 검사결과서로 규칙 원문이 달라지면 과거 승인값은 적용하지 않아.')
-
-            with gr.Tab('③ 보완결과서 생성'):
+            with gr.Tab('③ 보완결과서 생성', elem_id='stage3-report'):
                 report_input = gr.File(label='검사결과서 Excel', file_count='single',
                                        file_types=['.xlsx'], type='filepath')
                 report_round = gr.Number(label='보완 차수', value=1, precision=0, minimum=1, maximum=99)
                 gr.Markdown('검사결과서만으로 보완결과서 초안을 생성합니다. ④ ChatGPT 맞춤 스크립트 작성 후 ⑤에서 실제 데이터 연결 및 수정을 진행하고 ⑥에서 보완 전후 Excel 최종 반영을 수행합니다.')
                 make_report = gr.Button('보완결과서 초안 생성', variant='primary')
+                report_progress = gr.HTML(value='', elem_id='stage3-explicit-progress')
                 report_notice = gr.Markdown('')
                 report_download = gr.File(label='보완결과서 다운로드', interactive=False)
                 gr.Markdown('원본 라벨링데이터가 없는 경우 실제 보완 완료 건수는 0건으로 작성됩니다.')
+                gr.Markdown('생성된 초안은 바탕화면의 보완결과서 집합/보완결과서 초안 폴더에 자동 보관됩니다.')
+                open_draft_folder_btn = gr.Button('📂 보완결과서 초안 폴더 열기 (현재 PC)', variant='secondary')
+                open_draft_folder_notice = gr.Markdown('')
 
             with gr.Tab('④ ChatGPT 맞춤 스크립트'):
                 from chatgpt_script_bridge import build_script_help_tab
@@ -885,8 +1195,8 @@ def build_app():
 
             with gr.Tab('⑤ 실제 데이터 연결 및 수정'):
                 gr.Markdown('④에서 생성한 **보완결과서의 보완 후 상태**를 기준으로 실제 데이터를 대조합니다. '
-                            '007은 CSV 행/헤더, 그 외는 기존 JSON 방식으로 처리합니다. '
-                            'CSV는 전체 일괄 승인 또는 개별 승인을 지원합니다. 정상 및 보류 데이터도 포함하여 전체 보완 데이터셋을 생성하고 모든 파일명에 `_1차`를 붙입니다.')
+                            '사업별 파일 매핑 방식과 검사 구문규칙에 따라 지원되는 데이터 유형을 검증합니다. 지원되지 않는 유형은 확인 대상으로 남깁니다. '
+                            '기존 보완·제외 상태와 실제 수정 후보를 분리합니다. 정상 및 보류 데이터도 포함하여 전체 보완 데이터셋을 생성하고 모든 파일명에 `_1차`를 붙입니다.')
                 report_for_edit=gr.File(label='④에서 생성한 보완결과서 Excel',file_types=['.xlsx'],type='filepath')
                 load_completed=gr.Button('④ 보완결과서 불러오기',variant='secondary')
                 load_completed_notice=gr.Markdown('')
@@ -898,8 +1208,14 @@ def build_app():
                 destination_dir=gr.Textbox(label='수정본 저장 기준 폴더 (기본값: Windows 바탕화면)',
                     value=str(Path.home() / 'Desktop'),
                     info='자동 저장: 바탕화면/보완_1차/보완_1차/2.라벨링데이터_1차 (원본과 별도, 파일명 _1차.json 또는 _1차.csv)')
-                exclude_missing=gr.Checkbox(label="최종 보완 폴더임을 확인했으며, 삭제·제외 제안 파일의 미존재를 제외 보완 후보로 인정합니다 (JSON 전용)",value=False)
+                exclude_missing=gr.Checkbox(
+                    label=ATTESTATION_LABEL,
+                    value=False,
+                    interactive=False
+                )
+                gr.Markdown(ATTESTATION_HELP)
                 plan_button=gr.Button('보완결과서 내용과 실제 데이터 대조 · 수정계획 생성',variant='primary')
+                plan_progress=gr.HTML(value='', elem_id='stage5-plan-progress')
                 plan_notice=gr.Markdown('')
                 plan_csv=gr.File(label='생성된 수정계획 CSV (일괄 승인 시 재업로드 불필요)',interactive=False)
                 plan_preview=gr.Dataframe(label='수정계획 미리보기 (CSV 최대 200건 / JSON 최대 40건)',interactive=False)
@@ -933,6 +1249,7 @@ def build_app():
                     value=False,
                 )
                 apply_button=gr.Button('승인된 오류 실제 수정 · 전체 보완 데이터셋 생성 · 재검증',variant='primary')
+                apply_progress=gr.HTML(value='', elem_id='stage5-apply-progress')
                 apply_notice=gr.Markdown('')
                 gr.Markdown('### 생성된 보완_1차 수정본 확인')
                 corrected_folder=gr.Textbox(label='실제 수정본 저장 폴더 (복사하여 Windows 탐색기에서 열기)',
@@ -955,8 +1272,11 @@ def build_app():
                 final_verified=gr.Textbox(label='⑤ 수정·재검증 결과 CSV 경로',buttons=['copy'])
                 import_notice=gr.Markdown('')
                 excel_button=gr.Button('재검증 완료 건만 최종 Excel 반영',variant='primary')
+                final_progress=gr.HTML(value='', elem_id='stage6-final-progress')
                 excel_notice=gr.Markdown('')
                 excel_download=gr.File(label='최종 보완결과서 Excel',interactive=False)
+                open_final_folder_btn = gr.Button('📂 최종 보완결과서 폴더 열기 (현재 PC)', variant='secondary')
+                open_final_folder_notice = gr.Markdown('')
 
         # ④ 실행 완료 Excel을 State로 전달하며, ③ 초안만 있을 경우 사용자에게 안내.
         load_completed.click(
@@ -967,33 +1287,34 @@ def build_app():
         folder_browse.click(choose_local_folder,[source_dir],[source_dir,browse_notice],concurrency_limit=1)
         source_dir.change(lambda x:x,[source_dir],[folder_shared])
         plan_button.click(
-            dg_prepare_approval,
+            stream_plan_preparation,
             [report_for_edit, source_dir, exclude_missing],
             [
-                plan_notice, plan_csv, plan_preview,
+                plan_progress, plan_notice, plan_csv, plan_preview,
                 generated_plan_state, approved_plan,
                 apply_approval, verified_state, verified_csv,
             ],
             concurrency_limit=1,
             concurrency_id='dg_stage5',
+            show_progress='hidden',
         )
 
         reset_outputs = [
             generated_plan_state, plan_csv, plan_preview,
             approved_plan, apply_approval,
-            verified_state, verified_csv, plan_notice,
+            verified_state, verified_csv, plan_notice, plan_progress,
         ]
 
         report_for_edit.change(
-            dg_clear_generated_plan,
-            inputs=None,
-            outputs=reset_outputs,
+            dg_report_changed,
+            inputs=[report_for_edit],
+            outputs=[*reset_outputs, exclude_missing],
         )
 
         source_dir.change(
-            dg_clear_generated_plan,
+            lambda: (*dg_clear_generated_plan(), False),
             inputs=None,
-            outputs=reset_outputs,
+            outputs=[*reset_outputs, exclude_missing],
         )
 
         exclude_missing.change(dg_clear_generated_plan, inputs=None, outputs=reset_outputs)
@@ -1016,7 +1337,7 @@ def build_app():
             outputs=[apply_approval],
         )
         apply_button.click(
-            dg_apply_with_approval,
+            stream_apply_with_approval,
             [
                 generated_plan_state,
                 approved_plan,
@@ -1027,6 +1348,7 @@ def build_app():
                 report_for_edit,
             ],
             [
+                apply_progress,
                 apply_notice,
                 verified_csv,
                 verified_state,
@@ -1036,37 +1358,48 @@ def build_app():
             ],
             concurrency_limit=1,
             concurrency_id='dg_stage5',
+            show_progress='hidden',
         )
         open_folder_btn.click(dg_open_corrected_folder,[corrected_folder],[open_folder_notice])
         import_button.click(
-            lambda completed,chosen,verification:(
-                gr.update(value=chosen or completed),gr.update(value=verification),
-                '④ 보완결과서와 ⑤ 검증결과를 불러왔습니다.' if (chosen or completed) and verification else
-                '④ 보완결과서 또는 ⑤ 검증결과가 없습니다.'),
+            dg_import_final_evidence,
             [chatgpt_completed_state,report_for_edit,verified_state],
             [final_report,final_verified,import_notice])
-        excel_button.click(dg_finalize_from_report,
+        excel_button.click(stream_finalize_from_report,
             [final_report,final_verified,destination_dir],
-            [excel_notice,excel_download],concurrency_limit=1)
+            [final_progress,excel_notice,excel_download],concurrency_limit=1,show_progress='hidden')
 
-        uploads.change(on_uploaded_files, [uploads, workspace], [override, identified])
-        workspace.change(on_uploaded_files, [uploads, workspace], [override, identified])
-        add_button.click(register_workbooks, [uploads, workspace, override],
-                         [summary, conflicts, selector, register_msg, uploads, override], concurrency_limit=1)
-        refresh_button.click(refresh, inputs=[workspace], outputs=[summary, conflicts, selector])
-        workspace.change(refresh, inputs=[workspace], outputs=[summary, conflicts, selector])
-        selector.change(conflict_detail, [selector, workspace],
-                        [company, inspection, status, info])
-        approve_button.click(lambda k, s, r, n, a, w: change_decision(k, s, r, n, a, 'approve', w),
-                             [selector, source, reviewer, reason, ack, workspace],
-                             [summary, conflicts, selector, outcome], concurrency_limit=1)
-        revoke_button.click(lambda k, s, r, n, a, w: change_decision(k, s, r, n, a, 'revoke', w),
-                            [selector, source, reviewer, reason, ack, workspace],
-                            [summary, conflicts, selector, outcome], concurrency_limit=1)
-        make_report.click(create_report,
+        # User-only input events prevent programmatic output updates from firing
+        # another callback that could overwrite the freshly selected project.
+        comparison_outputs = [summary, conflicts, selector, project_conflicts, rule_status, monday_text]
+        registration_outputs = [register_msg, summary, conflicts]
+        event_options = dict(concurrency_id='rule_comparison_ui', concurrency_limit=1)
+        uploads.upload(upload_changed, [uploads, workspace],
+                       [override, identified, *registration_outputs], **event_options)
+        uploads.clear(upload_changed, [uploads, workspace],
+                      [override, identified, *registration_outputs], **event_options)
+        add_button.click(clear_registration_result, inputs=None, outputs=registration_outputs,
+                         queue=False).then(
+            register_workbooks, [uploads, workspace, override],
+            [*comparison_outputs, register_msg, uploads, override, identified], **event_options)
+        refresh_button.click(reload_workspace, [workspace, uploads, selector],
+                             [*comparison_outputs, register_msg, override, identified], **event_options)
+        workspace.input(reload_workspace, [workspace, uploads],
+                        [*comparison_outputs, register_msg, override, identified], **event_options)
+        selector.input(project_detail, [selector, workspace],
+                       [project_conflicts, rule_status, monday_text],
+                       trigger_mode='always_last', **event_options)
+        open_final_folder_btn.click(dg_open_final_report_folder, inputs=None,
+                                    outputs=[open_final_folder_notice], queue=False,
+                                    show_progress='hidden', api_name=False)
+        open_draft_folder_btn.click(dg_open_draft_folder, inputs=None,
+                                    outputs=[open_draft_folder_notice], queue=False,
+                                    show_progress='hidden', api_name=False)
+        make_report.click(stream_report,
                           [report_input, report_round],
-                          [report_notice, report_download], concurrency_limit=1)
-        demo.load(refresh, inputs=[workspace], outputs=[summary, conflicts, selector])
+                          [report_progress, report_notice, report_download],
+                          concurrency_limit=1, show_progress='hidden')
+        demo.load(refresh, inputs=[workspace], outputs=comparison_outputs)
     return demo
 
 

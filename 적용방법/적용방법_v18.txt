@@ -1,0 +1,14 @@
+﻿DataGuard v18 — ③ 초안 폴더 열기 버튼
+
+v17 적용 상태에서 DataGuard 종료 후 아래 2개 파일만 프로젝트 최상위 폴더에 덮어쓰세요.
+- dataguard_gradio_ui_v3.py
+- dataguard_gradio_ui_v3_1.py
+
+재실행 후 ③ 보완결과서 생성 화면 하단의 「📂 보완결과서 초안 폴더 열기 (현재 PC)」 버튼을 클릭하세요.
+자동 보관과 동일한 desktop_folder() 경로를 사용해 Windows 파일 탐색기를 엽니다.
+폴더가 없으면 초안 생성 안내를 표시합니다. 이미 존재하면 이번 실행에서 초안을 생성하지 않아도 열 수 있습니다.
+브라우저 팝업이 아니라 DataGuard 실행 PC의 파일 탐색기를 엽니다.
+v17 Excel 생성기, 서식 엔진, 자동 보관 및 진척률 코드는 변경하지 않습니다.
+
+테스트: python -m unittest test_open_draft_folder_v18 -v
+신규 5개 및 기존 38개 테스트 통과. Windows 탐색기 호출은 모의 테스트로 확인했으며 실제 Windows 화면은 미검증입니다.

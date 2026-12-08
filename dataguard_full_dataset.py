@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import tempfile
+from dataguard_absence_policy import CHECK, ABSENCE
 
 
 MANIFEST_NAME = "전체데이터셋_검증요약.json"
@@ -114,7 +115,7 @@ def copy_exclusive(source, target):
 
 
 def check_json_plan(
-    plan_csv, report_file, source_root, workdir
+    plan_csv, report_file, source_root, workdir, progress=None
 ):
     """
     JSON 수정계획을 원본과 다시 대조한다.
@@ -128,6 +129,7 @@ def check_json_plan(
         report_file,
         source_root,
         workdir, exclude_missing=policy,
+        progress=(lambda stage,text: progress(1,text)) if progress else None,
     )
 
     cols1, supplied = read_csv(plan_csv)
@@ -183,6 +185,7 @@ def apply_full_dataset(
     authorized,
     report_file=None,
     mode="json",
+    progress=None,
 ):
     """
     기존 수정 엔진은 유지하고,
@@ -220,16 +223,18 @@ def apply_full_dataset(
     ):
         raise ValueError("원본과 보완본 저장 폴더를 분리하세요.")
 
+    if progress: progress(1, "원본 라벨링 폴더 탐색 중")
     sources = scan_files(source_root)
 
     if not sources:
         raise ValueError("원본 라벨링데이터가 0개입니다.")
 
     # 전체 파일의 변경 전 해시 기록
-    original_hashes = {
-        rel: sha256(path)
-        for rel, path in sources.items()
-    }
+    original_hashes = {}
+    for file_no,(rel,path) in enumerate(sources.items(),1):
+        if progress and (file_no==1 or file_no%100==0 or file_no==len(sources) or len(sources)<=100):
+            progress(1, f"원본 해시 기록 중 · {file_no-1:,}/{len(sources):,}개 완료 · {path.name}")
+        original_hashes[rel] = sha256(path)
 
     report_hash = sha256(report_file)
     plan_hash = sha256(plan_csv)
@@ -286,15 +291,18 @@ def apply_full_dataset(
                 report_file,
                 source_root,
                 temp / "plan_check",
+                progress=progress,
             )
 
         # 기존 엔진을 임시 경로에서 실행
+        if progress: progress(1, "원본 해시 기록 완료 · 승인 계획과 원본 재대조 중")
         result = legacy_apply(
             plan_csv,
             source_root,
             temp,
             authorized,
             report_file=report_file,
+            **({"progress": progress} if progress is not None else {}),
         )
 
         staged_label = Path(result["output_dir"]).resolve()
@@ -323,7 +331,10 @@ def apply_full_dataset(
             raise ValueError("수정 엔진이 예상하지 않은 파일을 생성했습니다.")
 
         # 수정되지 않은 정상/보류 데이터까지 전체 복사
-        for rel, source in sources.items():
+        if progress: progress(3, f"승인 작업 처리 완료 · 전체 파일 {len(sources):,}개 데이터셋 생성 중")
+        for file_no,(rel, source) in enumerate(sources.items(),1):
+            if progress and (file_no==1 or file_no%100==0 or file_no==len(sources) or len(sources)<=100):
+                progress(3, f"전체 보완 데이터셋 구성 중 · {file_no-1:,}/{len(sources):,}개 확인 완료 · {rel.name}")
 
             target = staged_label / targets[rel]
 
@@ -361,6 +372,7 @@ def apply_full_dataset(
             })
 
         # 전체 파일 수 및 상대경로 검증
+        if progress: progress(4, f"전체 파일 {len(inventory):,}개 구성 완료 · 파일 수 및 원본 무결성 재검증 중")
         staged_files = scan_files(staged_label)
 
         if set(staged_files) != set(targets.values()):
@@ -372,7 +384,9 @@ def apply_full_dataset(
         if set(current_sources) != set(sources):
             raise ValueError("작업 중 원본 파일 목록 변경")
 
-        for rel, source in current_sources.items():
+        for file_no,(rel, source) in enumerate(current_sources.items(),1):
+            if progress and (file_no==1 or file_no%100==0 or file_no==len(current_sources) or len(current_sources)<=100):
+                progress(4, f"원본 무결성 재검증 중 · {file_no-1:,}/{len(current_sources):,}개 완료 · {rel.name}")
             if sha256(source) != original_hashes[rel]:
                 raise ValueError(f"원본 무결성 확인 실패: {rel}")
 
@@ -388,31 +402,58 @@ def apply_full_dataset(
             raise ValueError("⑤ 수정검증로그 확인 실패")
 
         # ⑥에서 실제 최종 경로를 읽도록 로그 수정
+        if progress: progress(4, "원본 및 전체 파일 확인 완료 · 검증로그 및 승인 이력 저장 중")
         rewrite_log_paths(log, staged_root, final_root)
 
         counts = result["counts"]
 
         success = counts.get("실제 수정·재검증 완료", 0)
         if mode == 'json':
-            from dataguard_report_data_editor import EXCLUDED, EXISTING, _index_files, _resolve, _read_json, _locate, _array_rules, _array_spec, _array_value_ok
+            from dataguard_report_data_editor import EXCLUDED, EXISTING, _index_files, confirmed_absent, _read_json, _locate, _array_rules, _array_spec, _array_value_ok, _existing_value_ok
+            from dataguard_value_rules import read_string_rules
             cols, log_rows = read_csv(log)
             final_index = _index_files(staged_label)
             excluded_rows = [r for r in log_rows if r.get('처리 상태')==EXCLUDED]
             for r in excluded_rows:
-                if _resolve(final_index,r['파일명'])[1]!='실제 파일 미발견':
+                if not confirmed_absent(final_index,r):
                     raise ValueError('제외 대상이 보완 데이터셋에 존재합니다.')
             counts['파일 제외·재검증 완료']=len(excluded_rows)
-            counts['제외 파일']=len({r['파일명'] for r in excluded_rows})
+            counts['제외 파일']=len({(r.get('파일경로',''),r['파일명']) for r in excluded_rows})
             existing_rows=[r for r in log_rows if r.get('처리 상태')==EXISTING]
-            rules=_array_rules(report_file)
+            rules=_array_rules(report_file); scalar_rules=read_string_rules(report_file)
             for r in existing_rows:
                 target=Path(r['저장 파일']).resolve()
                 # Log paths have already been rewritten to final root; validate staged copy.
                 target=staged_root / target.relative_to(final_root)
                 parent,key=_locate(_read_json(target),r['프로퍼티']);value=parent[key]
-                if not _array_value_ok(value,_array_spec(rules,r)) or value!=json.loads(r['보완 후 실제값']): raise ValueError('기존 보완값 재검증 실패')
+                if not _existing_value_ok(value,parent,key,r,rules,scalar_rules,json.loads(r['보완 전 실제값'])) or value!=json.loads(r['보완 후 실제값']): raise ValueError('기존 보완값 재검증 실패')
             counts['기존 보완값·재검증 완료']=len(existing_rows)
             success += len(excluded_rows)+len(existing_rows)
+
+        if mode == 'csv':
+            from dataguard_csv_report_editor import (EXISTING, ABSENT, Resolver, read_rules_only, verify_existing_record, resolved_path)
+            _, log_rows = read_csv(log)
+            rules,_ = read_rules_only(report_file)
+            resolver = Resolver(staged_label); cache = {}; absent_files=set(); existing_count=0; absent_count=0; path_cache={}; resolved_path.cache_clear()
+            for i,r in enumerate(log_rows,1):
+                if r.get('처리 상태') not in (EXISTING,ABSENT): continue
+                if progress and i%5000==0: progress(4, f'기존 보완 상태 재검증 중 · {i:,}/{len(log_rows):,}건')
+                raw=r['저장 파일']
+                if raw and raw not in path_cache: path_cache[raw]=staged_root / Path(raw).resolve().relative_to(final_root)
+                target=path_cache.get(raw)
+                if not verify_existing_record(r,resolver,rules,cache,target):
+                    raise ValueError('기존 보완 상태 재검증 실패: '+r['파일명'])
+                if r['처리 상태']==EXISTING: existing_count+=1
+                else:
+                    absent_count+=1
+                    # Unique physical CSV identity rather than JSON-shaped row IDs.
+                    import re
+                    name=r['파일명'].replace('\\','/'); proof=json.loads(r['작업목록'])[0]
+                    ref=Path(name); stem=re.sub(r'_\d+차$','',ref.stem); stem=re.sub(r'_\d+$','',stem)
+                    absent_files.add((proof['그룹'],proof.get('폴더',''),str(ref.parent),stem.casefold()))
+            if existing_count!=counts.get('기존 보완값·재검증 완료',0) or absent_count!=counts.get('파일 제외·재검증 완료',0):
+                raise ValueError('기존 보완 재검증 건수 불일치')
+            counts['제외 파일']=len(absent_files)
 
         if total_json_errors is not None:
             counts["수정 보류"] = max(
@@ -510,6 +551,7 @@ def apply_full_dataset(
             raise FileExistsError("기존 보완 데이터셋 덮어쓰기 금지")
 
         # 임시 경로에서 완성한 데이터셋을 최종 위치로 이동
+        if progress: progress(4, "검증 기록 저장 완료 · 최종 데이터셋 폴더 확정 중")
         staged_root.rename(final_root)
 
     result.update({
@@ -525,56 +567,61 @@ def apply_full_dataset(
         ),
     })
 
+    # Do not announce stage-⑤ completion unless the exact published evidence bundle
+    # is accessible and passes the same metadata checks used at stage ⑥.
+    verify_bundle(report_file, result["csv"])
     return result
 
 
-def verify_run(report_file, verified_csv):
-    """⑥ 실행 직전에 전체 데이터셋 및 로그의 무결성을 다시 확인."""
-
+def verify_bundle(report_file, verified_csv):
+    """Validate the exact stage-⑤ evidence bundle before handing it to stage ⑥."""
     verified_csv = Path(verified_csv).resolve()
     other = verified_csv.parent
-
     manifest_path = other / MANIFEST_NAME
     inventory_path = other / INVENTORY_NAME
-
+    if not verified_csv.is_file():
+        raise ValueError(f"⑤ 수정검증로그가 없습니다: {verified_csv}")
+    if other.name != "3.Other_1차":
+        raise ValueError(f"⑤ 검증로그는 원래 실행 폴더의 3.Other_1차에서 선택해야 합니다: {other}")
     if not manifest_path.is_file():
-        raise ValueError("V1.2 전체 데이터셋 검증요약이 없습니다.")
-
-    manifest = json.loads(
-        manifest_path.read_text(encoding="utf-8")
-    )
-
-
-    # V1.3 승인 기록과 실제 사용된 계획의 무결성 검증
+        raise ValueError(f"전체데이터셋_검증요약.json 누락: {other}. 같은 실행의 ⑤ 원본 검증로그와 검증요약을 확인하세요. 누락 시 ⑤를 다시 실행하세요. 검증 생략 금지.")
+    if not inventory_path.is_file():
+        raise ValueError(f"전체파일_검증목록.csv 누락: {other}. ⑤를 다시 실행하세요.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("version") not in ("1.2", "1.3"):
+        raise ValueError("지원하지 않는 전체 데이터셋 검증요약 버전")
     if manifest.get("version") == "1.3":
-
         approved_copy = other / "승인된_수정계획.csv"
         audit_copy = other / "수정승인이력.json"
-
         if not approved_copy.is_file() or not audit_copy.is_file():
-            raise ValueError("⑤ 승인 기록 파일 누락")
-
+            raise ValueError(f"⑤ 승인 기록 파일 누락: {other}")
         if sha256(approved_copy) != manifest["plan_sha256"]:
             raise ValueError("승인된 수정계획 변경 감지")
-
         if sha256(audit_copy) != manifest["approval_audit_sha256"]:
             raise ValueError("수정 승인 이력 변경 감지")
-
-
     if sha256(report_file) != manifest["report_sha256"]:
         raise ValueError("⑤ 실행 이후 보완결과서가 변경되었습니다.")
-
     if verified_csv.name != manifest["verification_log"]:
         raise ValueError("⑤ 검증로그 파일명이 일치하지 않습니다.")
-
     if sha256(verified_csv) != manifest["verification_log_sha256"]:
         raise ValueError("⑤ 검증로그 변경 감지")
-
     if sha256(inventory_path) != manifest["inventory_sha256"]:
         raise ValueError("전체 파일 검증목록 변경 감지")
+    label = other.parent / "2.라벨링데이터_1차"
+    if not label.is_dir():
+        raise ValueError(f"⑤ 전체 보완 데이터셋 폴더 누락: {label}")
+    if Path(manifest["output_root"]).resolve() != label.resolve():
+        raise ValueError("⑤ 검증요약의 데이터셋 경로가 현재 실행 폴더와 다릅니다.")
+    return other, manifest
 
+
+def verify_run(report_file, verified_csv, progress=None):
+    """⑥ 실행 직전에 전체 데이터셋 및 로그의 무결성을 다시 확인."""
+    other, manifest = verify_bundle(report_file, verified_csv)
+    inventory_path = other / INVENTORY_NAME
     label = other.parent / "2.라벨링데이터_1차"
 
+    if progress: progress(1, "보고서·승인 기록·검증로그 확인 완료 · 전체 보완 데이터셋 탐색 중")
     _, rows = read_csv(inventory_path)
 
     actual = scan_files(label)
@@ -590,9 +637,11 @@ def verify_run(report_file, verified_csv):
     if set(actual) != set(expected):
         raise ValueError("보완본 파일 누락 또는 추가 감지")
 
-    for rel, path in actual.items():
+    for file_no, (rel, path) in enumerate(actual.items(), 1):
         if sha256(path) != expected[rel]["보완본SHA256"]:
             raise ValueError(f"보완본 변경 감지: {rel}")
+        if progress and (file_no == 1 or file_no % 50 == 0 or file_no == len(actual)):
+            progress(1, f"보완본 무결성 확인 {file_no:,}/{len(actual):,}개 완료 · {rel.name}")
 
     return other
 
@@ -686,6 +735,7 @@ def prepare_approved_plan(
     approved_count = 0
     excluded_count = 0
     held_count = 0
+    verification_only_count = 0
 
     for base, actual in zip(original, reviewed):
 
@@ -715,7 +765,10 @@ def prepare_approved_plan(
         if not candidate:
 
             row["수정 승인"] = "N"
-            held_count += 1
+            if base.get("현재 상태") in (CHECK, ABSENCE):
+                verification_only_count += 1
+            else:
+                held_count += 1
 
         else:
 
@@ -763,7 +816,9 @@ def prepare_approved_plan(
         "candidate_operations": candidate_count,
         "approved_operations": approved_count,
         "excluded_operations": excluded_count,
-        "non_candidate_plan_rows": held_count,
+        "non_candidate_plan_rows": held_count + verification_only_count,
+        "verification_only_plan_rows": verification_only_count,
+        "held_plan_rows": held_count,
     }
 
     audit_path = approved_path.with_suffix(".audit.json")

@@ -1,0 +1,30 @@
+DataGuard v11 — ⑥ 보완 전후 Excel 최종 반영 진행률
+
+[적용]
+1. 실행 중인 DataGuard 서버를 종료하고 기존 파일을 백업합니다.
+2. 다음 5개 파일을 기존 프로젝트 최상위 폴더에 덮어씁니다.
+   dataguard_gradio_ui_v3.py
+   dataguard_gradio_ui_v3_1.py
+   dataguard_csv_report_editor.py
+   dataguard_report_data_editor.py
+   dataguard_full_dataset.py
+3. 기존 RUN_DATAGUARD.cmd 또는 python dataguard_gradio_ui_v3.py로 실행하고 브라우저 Ctrl+F5를 누릅니다.
+
+[변경 사항]
+- ⑥ 재검증 완료 건만 최종 Excel 반영 버튼 아래에 기존 ③~⑤와 동일한 진행 표시창 추가.
+- 파란색 진행 영역, 회색 미진행 영역, 성공 시 녹색, 실패 시 빨간색. 경과시간 약 1초마다 갱신.
+- 0% 입력 확인, 20% 보고서·승인 기록·로그 확인 및 전체 보완본 무결성 검사,
+  40% 전체 보완본 무결성 확인 후 실제 수정본·검증로그 분석 및 Excel 읽기,
+  60% Excel 상세 목록 재대조·반영, 80% 종합 현황 반영 완료 및 최종 Excel 저장,
+  100% 최종 Excel 저장 및 다운로드 준비 완료.
+- 보완본 해시 검증 파일 수, CSV 파일/검증로그/Excel 후보 행 수(5,000행 단위), JSON Excel 대조 행 수(500행 단위) 표시.
+- 진행률은 완료된 작업 단계 기준입니다. 실제 오류 행 처리율이나 잔여시간 예측이 아닙니다.
+- 새 실행 시작 시 이전 결과 화면 초기화. 실패 시 100% 미표시 및 결과 다운로드 초기화.
+- 원본 보존, 기존 검증 기준·집계·파일명·저장 위치·다운로드 및 ①~⑤ 기능을 변경하지 않았습니다.
+- 100%는 최종 Excel 생성 완료를 의미하며 전체 오류 해결을 의미하지 않습니다.
+- 기존 v8 chatgpt_script_bridge.py 등은 교체하지 않습니다. ④ 자동 보관과 ⑥의 저장 위치 정책은 그대로입니다.
+
+[테스트]
+python -m unittest test_finalize_progress_v11 test_apply_progress_v10 test_plan_progress_v9 -v
+Gradio 6.5.1 환경에서 15개 테스트 통과: CSV/JSON ⑤→⑥ 연동, 원본 불변, 변조 차단, 누락/실패, 경과시간 및 두 UI 구성, v9/v10 회귀.
+실제 Windows 브라우저 렌더링 및 007 전체 데이터 저장은 미검증. 이전에 보고된 별도 파일명/저장 정책 회귀 문제는 수정 범위 외이며 재시험하지 않았습니다.

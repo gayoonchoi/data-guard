@@ -1,0 +1,34 @@
+test_csv (test_plan_progress_v9.PlanProgressTests.test_csv) ... ok
+test_failure (test_plan_progress_v9.PlanProgressTests.test_failure) ... ok
+test_heartbeat (test_plan_progress_v9.PlanProgressTests.test_heartbeat) ... ok
+test_json (test_plan_progress_v9.PlanProgressTests.test_json) ... ok
+test_ui (test_plan_progress_v9.PlanProgressTests.test_ui) ... ok
+test_csv (test_apply_progress_v10.ApplyProgressTests.test_csv) ... ok
+test_heartbeat_and_failure (test_apply_progress_v10.ApplyProgressTests.test_heartbeat_and_failure) ... ok
+test_json (test_apply_progress_v10.ApplyProgressTests.test_json) ... ok
+test_no_approval (test_apply_progress_v10.ApplyProgressTests.test_no_approval) ... ok
+test_ui (test_apply_progress_v10.ApplyProgressTests.test_ui) ... ok
+test_csv (test_finalize_progress_v11.FinalProgressTests.test_csv) ... ok
+test_heartbeat_failure (test_finalize_progress_v11.FinalProgressTests.test_heartbeat_failure) ... ok
+test_json (test_finalize_progress_v11.FinalProgressTests.test_json) ... ok
+test_missing (test_finalize_progress_v11.FinalProgressTests.test_missing) ... ok
+test_ui (test_finalize_progress_v11.FinalProgressTests.test_ui) ... ok
+test_ambiguous_not_deleted (test_residual_v12.ResidualTests.test_ambiguous_not_deleted) ... ok
+test_changed_after_plan (test_residual_v12.ResidualTests.test_changed_after_plan) ... ok
+test_existing_missing_end_to_end (test_residual_v12.ResidualTests.test_existing_missing_end_to_end) ... ok
+test_repeat_after_real_fix (test_residual_v12.ResidualTests.test_repeat_after_real_fix) ... ok
+test_unconfirmed_and_residual (test_residual_v12.ResidualTests.test_unconfirmed_and_residual) ... ok
+test_inventory_missing (test_evidence_bundle_v13.BundleTests.test_inventory_missing) ... ok
+test_missing_manifest_blocks_stage5_and6 (test_evidence_bundle_v13.BundleTests.test_missing_manifest_blocks_stage5_and6) ... ok
+test_no_mutations_complete_bundle (test_evidence_bundle_v13.BundleTests.test_no_mutations_complete_bundle) ... ok
+test_success_passes_bundle_path_to_stage6 (test_evidence_bundle_v13.BundleTests.test_success_passes_bundle_path_to_stage6) ... ok
+test_wrong_run_log (test_evidence_bundle_v13.BundleTests.test_wrong_run_log) ... ok
+test_invalid_input_no_archive (test_final_archive_v14.ArchiveTests.test_invalid_input_no_archive) ... ok
+test_partial_copy_cleanup (test_final_archive_v14.ArchiveTests.test_partial_copy_cleanup) ... ok
+test_separate_and_duplicates (test_final_archive_v14.ArchiveTests.test_separate_and_duplicates) ... ok
+test_ui_archive (test_final_archive_v14.ArchiveTests.test_ui_archive) ... ok
+
+----------------------------------------------------------------------
+Ran 29 tests in 6.655s
+
+OK

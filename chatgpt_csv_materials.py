@@ -25,11 +25,16 @@ def read_csv_records(path):
     return header, reader, enc
 
 
-def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group, max_groups, fallback_dir):
+def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group, max_groups, fallback_dir, progress=None):
     from chatgpt_material_collector import (excel_sheets, normalize_header, identify_columns,
         scan_label_folder, write_csv)
+    def notify(done, message):
+        if progress is not None:
+            progress(done, message)
+    notify(0, "라벨링 CSV 폴더 탐색 중")
     index, scanned = scan_label_folder(data_dir)
     alt_index, alt_scanned = scan_label_folder(fallback_dir) if fallback_dir else ({}, 0)
+    notify(1, f"라벨링 파일 {scanned + alt_scanned:,}개 탐색 완료 · 검사 오류 목록 분석 중")
     records = []; grouped = defaultdict(list); candidates = defaultdict(list); lookup = {}; stats = Counter()
     for sheet, rows in excel_sheets(inspection):
         if '오류목록' not in normalize_header(sheet): continue
@@ -56,6 +61,8 @@ def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group
                    'Excel행번호':'','Pandas_iloc':'','매칭상태':'','최종폴더상태':'','원본출처':'',
                    '실제파일상대경로':'','패키지내파일명':'','샘플Excel행번호':'','CSV인코딩':'','현재파일_오류재현':'미검증'}
             ix = len(records); records.append(rec)
+            if len(records) % 5000 == 0:
+                notify(1, f"검사 오류 목록 {len(records):,}행 분석 중")
             if key in grouped or max_groups is None or len(grouped) < max_groups: grouped[key].append(ix)
             else: stats['overflow'] += 1; key = None
             if not ref:
@@ -81,6 +88,7 @@ def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group
             rec['실제파일상대경로'] = found.relative_to(root).as_posix()
             candidates[found].append((n,ix,key,root == data_dir))
 
+    notify(2, f"검사 오류 {len(records):,}행 분석 완료 · CSV 파일 및 행 대조 중")
     project = re.search(r'\((\d{3})\)', inspection.name)
     output = output_root / f'{project[1] if project else "사업미상"}_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:6]}'
     for sub in ('1_검사결과서','2_보완결과서','3_대표_라벨링데이터','4_검증메타데이터'):
@@ -89,7 +97,8 @@ def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group
     shutil.copy2(draft,output/'2_보완결과서'/draft.name)
     sample_data = {}; sample_ids = defaultdict(list); headers = {}
     # Per source: stream all logical records once; retain only first N valid distinct rows per type.
-    for path, refs in candidates.items():
+    for file_index, (path, refs) in enumerate(candidates.items(), 1):
+        notify(2, f"CSV 파일 대조 {file_index:,}/{len(candidates):,}개 처리 중 · {len(refs):,}개 참조행")
         by_n = defaultdict(list)
         for n,ix,key,current in refs: by_n[n].append((ix,key,current))
         local = defaultdict(dict); seen = set(); enc = ''; error = None
@@ -121,6 +130,7 @@ def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group
             for key,pool in local.items():
                 for n,(ix,row) in pool.items():
                     sample_data[ix]=(path,n,row); sample_ids[key].append(ix)
+    notify(3, f"CSV 파일·행 대조 완료 · 대표 CSV 행 추출 및 검증 자료 저장 중")
     manifest=[]; summary=[]; exports={}
     for k,(key, ids) in enumerate(grouped.items(),1):
         groupid=f'TYPE-{k:03d}'; chosen=[]; identities=set()
@@ -160,4 +170,5 @@ def collect_csv_materials(inspection, draft, data_dir, output_root, *, per_group
         (output/'3_대표_라벨링데이터'/'실제_오류파일_미발견_안내.txt').write_text('대표 CSV 행 추출 0건. 전체 오류 확인결과 및 매핑 상태를 확인하세요. 미발견은 삭제 확정이 아닙니다.',encoding='utf-8')
     prompt=output/'ChatGPT_요청_프롬프트.txt'; prompt.write_text(prompt_policy(inspection,'csv_row'),encoding='utf-8-sig')
     (output/'업로드_전_보안확인.txt').write_text('회사/TTA 외부 공유 승인 및 개인정보·기밀 검토 후에만 업로드하세요. CSV 샘플은 일부 행이며 실제 오류 재현은 미검증입니다. 원본은 수정하지 않았습니다.',encoding='utf-8')
+    notify(4, '대표 CSV 및 검증 자료 저장 완료 · 최종 요청 프롬프트 작성 중')
     return {'folder':output,'inspection_errors':len(records),'group_count':len(grouped),'sample_files':len(exports),'scanned_files':scanned,'fallback_scanned':alt_scanned,'fallback_hit':fallback_hits,'unmatched_count':len(records)-found_count,'group_limit_skipped':stats['overflow'],'manifest':manifest_path,'prompt':prompt,'reconciled_deleted_rows':0,'checked_error_rows':len(records),'missing_error_rows':missing,'ambiguous_error_rows':ambiguous,'mapping_mode':'csv_row','valid_error_rows':found_count}
