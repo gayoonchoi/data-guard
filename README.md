@@ -14,7 +14,7 @@
 
 <img width="1042" height="571" alt="image" src="https://github.com/user-attachments/assets/10c26960-9714-4425-b65f-0eddd9101471" />
 
-> ** 사용 매뉴얼 · PoC 시연 **
+> **사용 매뉴얼 · PoC 시연** 
 > https://drive.google.com/drive/folders/1fevNCOD5j04n_Ej2G3ktTHdsd7Mj_BDX?usp=sharing
 > 
 ## 1. 프로젝트 개요
