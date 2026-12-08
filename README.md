@@ -14,7 +14,9 @@
 
 <img width="1042" height="571" alt="image" src="https://github.com/user-attachments/assets/10c26960-9714-4425-b65f-0eddd9101471" />
 
-
+> ** 사용 매뉴얼 · PoC 시연 **
+> https://drive.google.com/drive/folders/1fevNCOD5j04n_Ej2G3ktTHdsd7Mj_BDX?usp=sharing
+> 
 ## 1. 프로젝트 개요
 
 AI 학습데이터 품질검증 업무에서는 사업마다 다른 구문규칙과 데이터 구조를 바탕으로 검사결과서의 오류 목록을 확인하고, 실제 라벨링데이터를 대조한 뒤 보완결과서를 작성해야 합니다.
