@@ -12,6 +12,11 @@
 > **개발 현황 · 2026.12.08**  
 > 검사결과서 등록부터 실제 데이터 보완, 재검증 및 최종 Excel 생성까지 연결한 로컬 실행형 업무 자동화 PoC입니다. Rule Engine과 담당자 승인(HITL)을 중심으로 동작하며, ChatGPT는 오류 분석과 수정 방법 제안을 보조합니다. 독립적인 LLM API 호출이나 자율 Multi-Agent 실행은 현재 운영 흐름에 포함하지 않습니다.
 
+<img width="1042" height="571" alt="image" src="https://github.com/user-attachments/assets/10c26960-9714-4425-b65f-0eddd9101471" />
+
+> **사용 매뉴얼 · PoC 시연** <br>
+> https://drive.google.com/drive/folders/1fevNCOD5j04n_Ej2G3ktTHdsd7Mj_BDX?usp=sharing
+> 
 ## 1. 프로젝트 개요
 
 AI 학습데이터 품질검증 업무에서는 사업마다 다른 구문규칙과 데이터 구조를 바탕으로 검사결과서의 오류 목록을 확인하고, 실제 라벨링데이터를 대조한 뒤 보완결과서를 작성해야 합니다.
