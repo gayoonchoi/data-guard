@@ -313,7 +313,8 @@ def make_plan(report,source_folder,output_dir,exclude_missing=False,progress=Non
             status='수동 확인 필요: '+str(e)[:180]
         record['현재 상태']=status;counts[status]+=1;rows.append(record)
     if progress: progress(3, f'실제 데이터 대조 및 후보 분류 완료 · 오류행 {len(rows):,}건 · 수정계획 CSV 저장 중')
-    plan=output_dir/'보완결과서_기반_수정계획.csv';_write_csv(plan,rows,COLUMNS)
+    plan = output_dir / f"{_normalized_report_stem(report)}_수정계획.csv"
+    _write_csv(plan, rows, COLUMNS)
     info={'전체 오류행':len(rows),'수정 후보':counts.get('수정 후보 · 승인 대기',0),
           '확인 필요':len(rows)-counts.get('수정 후보 · 승인 대기',0)-counts.get(CHECK,0)-counts.get(ABSENCE,0),
           '기존 보완 확인':counts.get(CHECK,0),'기존 파일 부재 확인':counts.get(ABSENCE,0)}

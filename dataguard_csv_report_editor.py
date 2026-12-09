@@ -388,7 +388,11 @@ def make_plan(report,source_folder,output_dir,progress=None,exclude_missing=Fals
     plans,_,_,counts,_,_,_=analyze(report,source_folder,progress=progress,exclude_missing=exclude_missing)
     if progress: progress(3, f"실제 데이터 대조 및 후보 분류 완료 · 오류행 {counts['전체 오류행']:,}건 · 수정계획 CSV 저장 중")
     d=Path(output_dir); d.mkdir(parents=True,exist_ok=True)
-    path=d/'CSV_보완결과서_기반_수정계획.csv'; write_table(path,plans,COLS)
+    
+    from dataguard_report_data_editor import _normalized_report_stem
+    
+    path = d / f"{_normalized_report_stem(report)}_수정계획.csv"
+    write_table(path, plans, COLS)
     if progress: progress(4, '수정계획 CSV 저장 완료 · 승인 연결 및 무결성 확인 중')
     return {'path':str(path),'rows':plans,'counts':counts}
 
